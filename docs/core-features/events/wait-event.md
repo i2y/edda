@@ -82,7 +82,7 @@ Timers and timeouts never fire before their deadline. SQLite and MySQL store who
 
 `ReceivedEvent` object containing:
 
-- `data`: Event data: its JSON value (a dict, a list, a string, ...), or the Pydantic model if specified and the data is an object
+- `data`: Event data: its JSON value (a dict, a list, a string, ...), its text, or its bytes (`bytes`) (see [The Event's Data](cloudevents-http-binding.md#the-events-data)), or the Pydantic model if specified and the data is an object
 - `type`: CloudEvents type
 - `source`: Event source
 - `subject`: Optional event subject

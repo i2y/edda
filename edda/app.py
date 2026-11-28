@@ -6,6 +6,8 @@ application for handling CloudEvents and executing workflows.
 """
 
 import asyncio
+import base64
+import binascii
 import functools
 import json
 import logging
@@ -107,6 +109,13 @@ _CLOUDEVENT_CONTEXT_ATTRIBUTES = (
 )
 
 
+def _is_binary_mode(lowered: dict[str, str]) -> bool:
+    """Whether a request (its headers, lowercased) is in binary mode: it has
+    a ce-specversion header and no CloudEvents Content-Type."""
+    structured = lowered.get("content-type", "").startswith("application/cloudevents")
+    return bool(is_binary(lowered)) or ("ce-specversion" in lowered and not structured)
+
+
 def _sent_cloudevent_attributes(headers: dict[str, str], body: bytes) -> dict[str, Any] | None:
     """The attributes of an incoming event as the request carries them, or
     None for a request that holds no event (from_http refuses it).
@@ -116,14 +125,109 @@ def _sent_cloudevent_attributes(headers: dict[str, str], body: bytes) -> dict[st
     in structured mode, the body is the event.
     """
     lowered = {name.lower(): value for name, value in headers.items()}
-    structured = lowered.get("content-type", "").startswith("application/cloudevents")
-    if is_binary(lowered) or ("ce-specversion" in lowered and not structured):
+    if _is_binary_mode(lowered):
         return {name[3:]: value for name, value in lowered.items() if name.startswith("ce-")}
     try:
         event = json.loads(body) if body else None
     except ValueError:
         return None
     return event if isinstance(event, dict) else None
+
+
+def _media_type(content_type: Any) -> str | None:
+    """A media type: a content type without its parameters, lowercased; None
+    for none."""
+    media_type = str(content_type or "").split(";", 1)[0].strip().lower()
+    return media_type or None
+
+
+def _is_json_media_type(media_type: str) -> bool:
+    """Whether data of media_type is JSON: */json or */*+json (the JSON
+    format of CloudEvents, §3.1)."""
+    return media_type.endswith("/json") or media_type.endswith("+json")
+
+
+def _refuse_constant(name: str) -> Any:
+    raise ValueError(f"{name} is not JSON")
+
+
+def _json_value(data: bytes) -> Any:
+    """The JSON value of data. Raises ValueError for data that is not JSON
+    (NaN and Infinity are not)."""
+    return json.loads(data.decode("utf-8"), parse_constant=_refuse_constant)
+
+
+def _event_data_from_bytes(data: bytes, media_type: str | None, json_if_it_parses: bool) -> Any:
+    """An event's data as its channel message stores it (SEMANTICS §3c), by
+    its datacontenttype: the JSON value of a JSON type (data that is not
+    JSON is refused), the text of a text/* type if it is UTF-8, and the
+    bytes of any other type. Untyped data is bytes, or its JSON value if it
+    is JSON and json_if_it_parses. Empty data is no data.
+
+    Raises:
+        ValueError: If a JSON type's data is not JSON
+    """
+    if not data:
+        return None
+    if media_type is None:
+        if json_if_it_parses:
+            try:
+                return _json_value(data)
+            except ValueError:
+                return data
+        return data
+    if _is_json_media_type(media_type):
+        try:
+            return _json_value(data)
+        except ValueError:
+            raise ValueError(
+                f"The data is not JSON, but its datacontenttype is {media_type}"
+            ) from None
+    if media_type.startswith("text/"):
+        try:
+            return data.decode("utf-8")
+        except UnicodeDecodeError:
+            return data
+    return data
+
+
+def _incoming_event_data(headers: dict[str, str], body: bytes, sent: dict[str, Any]) -> Any:
+    """The data of an incoming event as its channel message stores it
+    (SEMANTICS §3c), read by its datacontenttype the same way in both
+    content modes. In binary mode the data is the body, and the
+    Content-Type its type; in structured mode the data member, or the bytes
+    of data_base64. The data member of a type that is not JSON is the text
+    of the data.
+
+    The CloudEvents SDK reads data otherwise: a binary-mode body as JSON
+    whatever its type, and a structured data member as it is.
+
+    Raises:
+        ValueError: If the data is not what its datacontenttype says
+    """
+    lowered = {name.lower(): value for name, value in headers.items()}
+    if _is_binary_mode(lowered):
+        return _event_data_from_bytes(
+            body, _media_type(lowered.get("content-type")), json_if_it_parses=True
+        )
+    media_type = _media_type(sent.get("datacontenttype"))
+    if "data_base64" in sent:
+        encoded = sent["data_base64"]
+        if not isinstance(encoded, str):
+            raise ValueError("data_base64 must be a string")
+        try:
+            decoded = base64.b64decode(encoded, validate=True)
+        except binascii.Error:
+            raise ValueError("data_base64 is not base64") from None
+        return _event_data_from_bytes(decoded, media_type, json_if_it_parses=False)
+    data = sent.get("data")
+    if "data" in sent and media_type is not None and not _is_json_media_type(media_type):
+        if not isinstance(data, str):
+            raise ValueError(
+                f"The data of an event of datacontenttype {media_type} must be a string"
+            )
+        return _event_data_from_bytes(data.encode("utf-8"), media_type, json_if_it_parses=False)
+    return data
 
 
 def _require_cloudevent_attributes(attributes: dict[str, Any] | None) -> None:
@@ -1840,6 +1944,9 @@ class EddaApp:
                 # from_http stamps an event without a time with the time it
                 # reads it. The stored event keeps the attributes sent.
                 del event["time"]
+            if sent is not None:
+                # The data by its datacontenttype, as every runtime reads it
+                event.data = _incoming_event_data(headers, body, sent)
 
             # Store the event; its handlers and deliveries run in background tasks
             await self.handle_cloudevent(event)

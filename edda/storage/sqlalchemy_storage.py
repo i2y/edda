@@ -4054,11 +4054,12 @@ class SQLAlchemyStorage:
 
         message_id = str(uuid.uuid4())
 
-        # Determine data type and serialize
-        if isinstance(data, bytes):
+        # Determine data type and serialize: bytes are a binary message,
+        # which every runtime receives as bytes (SEMANTICS §3)
+        if isinstance(data, (bytes, bytearray, memoryview)):
             data_type = "binary"
             data_json = None
-            data_binary = data
+            data_binary = bytes(data)
         else:
             data_type = "json"
             data_json = json.dumps(data)

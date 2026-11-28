@@ -26,11 +26,30 @@ curl -X POST http://localhost:8001/ \
 
 Both modes are fully supported by Edda's CloudEvents implementation. A request that carries the `ce-*` attribute headers is read in binary mode; the body of any other request is read as a structured event, whatever its `Content-Type`.
 
+### The Event's Data
+
+Edda reads the event's data by its `datacontenttype` (without parameters), the same way in both content modes:
+
+| `datacontenttype` | The data is |
+|-------------------|-------------|
+| JSON (`*/json`, `*/*+json`) | its JSON value |
+| `text/*` | its text (`str`) if it is UTF-8, otherwise its bytes |
+| anything else | its bytes (`bytes`) |
+| none, structured mode | the JSON value of `data`, or the bytes of `data_base64` |
+| none, binary mode | the body's JSON value if it is JSON, otherwise its bytes |
+
+- In structured mode, `data_base64` is decoded and then read by the type: with `application/json`, it is a JSON value.
+- With a type that is not JSON, the `data` member is the text of the data and must be a string. With `application/xml`, `"data": "<a/>"` is the bytes `<a/>`.
+- Empty data, an empty body or an empty `data_base64` is no data (`None`).
+- Data that its type says is JSON but is not JSON, a `data` member that is not a string with a type that is not JSON, and a `data_base64` that is not base64 are refused with `400`, and nothing is stored.
+
+Bytes are stored as bytes (a binary message), which a workflow of Romancy receives as a `[]byte` and one of Shikibu as a String in the binary encoding.
+
 ### How the Event Is Stored
 
 Edda stores the event as one message on its channel, in the form that the endpoints of Romancy and Shikibu store too, so a workflow of any of them receives it:
 
-- The message's data is the event's data. A `receive()` of the channel returns it.
+- The message's data is the event's data: JSON, or bytes. A `receive()` of the channel returns it.
 - The message's metadata holds the event's attributes under `ce_` keys: `ce_specversion`, `ce_id`, `ce_source` and `ce_type`, and those of `ce_time`, `ce_datacontenttype`, `ce_dataschema` and `ce_subject` that the event has. `ce_extensions` holds the extension attributes, except `capabilitytoken`.
 
 `wait_event()` returns the data with these attributes. An event without a `time` is stored without one.

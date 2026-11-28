@@ -203,7 +203,7 @@ def _check_json_payload(data: Any, metadata: dict[str, Any] | None) -> None:
     from edda.exceptions import InvalidArgumentError
 
     try:
-        if not isinstance(data, bytes):
+        if not isinstance(data, (bytes, bytearray, memoryview)):
             json.dumps(data)
         if metadata:
             json.dumps(metadata)
@@ -1117,7 +1117,8 @@ class ReceivedEvent:
 
     Attributes:
         data: The event payload: its JSON value (a dict, or the Pydantic model
-            given), or {"_binary": bytes} for data that is not JSON
+            given), its text, or its bytes (bytes) for data that is neither
+            (SEMANTICS §3c)
         type: CloudEvent type (e.g., "payment.completed")
         source: CloudEvent source (e.g., "payment-service")
         id: Unique event identifier
@@ -1214,8 +1215,8 @@ def _convert_channel_message_to_received_event(
     if model is not None and isinstance(msg.data, dict):
         data = from_json_dict(msg.data, model)
     elif isinstance(msg.data, (bytes, bytearray, memoryview)):
-        # bytes data - wrap in dict for ReceivedEvent compatibility
-        data = {"_binary": msg.data}
+        # Bytes, as every runtime receives them (SEMANTICS §3)
+        data = bytes(msg.data)
     else:
         # Any JSON value: an event's data need not be an object.
         data = msg.data

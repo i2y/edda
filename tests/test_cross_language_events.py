@@ -6,11 +6,13 @@ channel message whose data is the event's data, with the event's attributes
 under the ce_ keys of its metadata. A workflow of another runtime waits for the
 event with wait_event. The runtime that stored the event delivers it, since the
 delivery covers the waiters of every runtime, and records the receive in its
-own form. The waiter's runtime then replays that record (SEMANTICS §3). The
-three runtimes share one SQLite file. Romancy and Shikibu take part through the
+own form. The waiter's runtime then replays that record (SEMANTICS §3). Every
+direction runs with JSON data, bytes (data_base64, which each runtime stores
+as bytes and receives as its byte type) and text. The three runtimes share one
+SQLite file. Romancy and Shikibu take part through the
 crosstest CLIs of their repositories: wait-event mode waits for one event and
-prints it, and post-event mode sends one through that runtime's endpoint in its
-own process.
+prints it (bytes in base64 under data_base64), and post-event mode sends one
+through that runtime's endpoint in its own process.
 
 Requirements: as tests/test_cross_language_supervisor.py.
 """
@@ -18,6 +20,7 @@ Requirements: as tests/test_cross_language_supervisor.py.
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import json
 import shutil
@@ -63,37 +66,57 @@ ATTRIBUTES = (
 
 @workflow
 async def crosstest_wait_event(ctx: WorkflowContext, event_type: str) -> dict[str, Any]:
-    """Wait for one event of a type, as the wait-event mode of the CLIs does."""
+    """Wait for one event of a type, as the wait-event mode of the CLIs does:
+    bytes in base64 under data_base64."""
     event = await wait_event(ctx, event_type)
+    data: dict[str, Any] = (
+        {"data_base64": base64.b64encode(event.data).decode("ascii")}
+        if isinstance(event.data, bytes)
+        else {"data": event.data}
+    )
     return {
-        "data": event.data,
+        **data,
         **{name: getattr(event, name) for name in ATTRIBUTES},
         "extensions": event.extensions,
     }
 
 
-def an_event(event_type: str, sent_by: str) -> dict[str, Any]:
-    """A structured CloudEvent with every attribute. Its data is not an
-    object: replaying another runtime's record of it needs the record to
-    say that it is JSON."""
+# The kinds of data an event carries in each direction: JSON that is not an
+# object (replaying another runtime's record of it needs the record to say
+# that it is JSON), bytes, and text that would be a number as JSON.
+KINDS = {
+    "json": {"datacontenttype": "application/json", "data": [1, 2, {"n": 3}]},
+    "bytes": {
+        "datacontenttype": "application/octet-stream",
+        "data_base64": base64.b64encode(b"\xff\x00abc").decode("ascii"),
+    },
+    "text": {"datacontenttype": "text/plain", "data": "42"},
+}
+
+kinds = pytest.mark.parametrize("kind", list(KINDS))
+
+
+def an_event(event_type: str, sent_by: str, kind: str) -> dict[str, Any]:
+    """A structured CloudEvent with every attribute and data of a kind."""
     return {
         "specversion": "1.0",
         "id": f"{sent_by}-1",
         "source": f"crosstest/{sent_by}",
-        "type": event_type,
+        "type": f"{event_type}.{kind}",
         "time": "2026-11-28T01:02:03.456789Z",
         "subject": "order-9",
-        "datacontenttype": "application/json",
         "dataschema": "https://example.com/order.json",
         "region": "eu",
-        "data": [1, 2, {"n": 3}],
+        **KINDS[kind],
     }
 
 
 def received(event: dict[str, Any]) -> dict[str, Any]:
-    """What wait_event returns for the event in every runtime."""
+    """What wait_event returns for the event in every runtime, as the
+    wait-event mode prints it."""
+    data = {name: event[name] for name in ("data", "data_base64") if name in event}
     return {
-        "data": event["data"],
+        **data,
         **{name: event[name] for name in ATTRIBUTES},
         "extensions": {"region": "eu"},
     }
@@ -284,15 +307,17 @@ def go_received(out: dict[str, Any]) -> Any:
 
 def ruby_received(out: dict[str, Any]) -> Any:
     assert out["received"] is True, out
-    return {"data": out["data"], **out["cloudevent"]}
+    data = {name: out[name] for name in ("data", "data_base64") if name in out}
+    return {**data, **out["cloudevent"]}
 
 
 # Edda's endpoint
 
 
 @requires_go
-async def test_go_receives_an_event_that_edda_stored(go_binary, cross_db, edda_app):
-    event = an_event("crosstest.edda_to_go", "edda")
+@kinds
+async def test_go_receives_an_event_that_edda_stored(go_binary, cross_db, edda_app, kind):
+    event = an_event("crosstest.edda_to_go", "edda", kind)
     async with waiter_cli(
         go_cmd(go_binary, cross_db, "wait-event", f"--event-type={event['type']}", "--timeout=90")
     ) as waiter:
@@ -303,8 +328,9 @@ async def test_go_receives_an_event_that_edda_stored(go_binary, cross_db, edda_a
 
 
 @requires_ruby
-async def test_ruby_receives_an_event_that_edda_stored(cross_db, edda_app):
-    event = an_event("crosstest.edda_to_ruby", "edda")
+@kinds
+async def test_ruby_receives_an_event_that_edda_stored(cross_db, edda_app, kind):
+    event = an_event("crosstest.edda_to_ruby", "edda", kind)
     async with waiter_cli(
         ruby_cmd(cross_db, "wait-event", f"--event-type={event['type']}", "--timeout=90"),
         cwd=SHIKIBU_DIR,
@@ -319,8 +345,9 @@ async def test_ruby_receives_an_event_that_edda_stored(cross_db, edda_app):
 
 
 @requires_go
-async def test_edda_receives_an_event_that_romancy_stored(go_binary, cross_db, edda_app):
-    event = an_event("crosstest.romancy_to_edda", "romancy")
+@kinds
+async def test_edda_receives_an_event_that_romancy_stored(go_binary, cross_db, edda_app, kind):
+    event = an_event("crosstest.romancy_to_edda", "romancy", kind)
     instance_id = await edda_waits(cross_db, event["type"])
     out = await run_cli(go_cmd(go_binary, cross_db, "post-event", f"--event={json.dumps(event)}"))
     assert out == {"status": 202}
@@ -329,8 +356,9 @@ async def test_edda_receives_an_event_that_romancy_stored(go_binary, cross_db, e
 
 @requires_go
 @requires_ruby
-async def test_ruby_receives_an_event_that_romancy_stored(go_binary, cross_db):
-    event = an_event("crosstest.romancy_to_ruby", "romancy")
+@kinds
+async def test_ruby_receives_an_event_that_romancy_stored(go_binary, cross_db, kind):
+    event = an_event("crosstest.romancy_to_ruby", "romancy", kind)
     async with waiter_cli(
         ruby_cmd(cross_db, "wait-event", f"--event-type={event['type']}", "--timeout=90"),
         cwd=SHIKIBU_DIR,
@@ -348,8 +376,9 @@ async def test_ruby_receives_an_event_that_romancy_stored(go_binary, cross_db):
 
 
 @requires_ruby
-async def test_edda_receives_an_event_that_shikibu_stored(cross_db, edda_app):
-    event = an_event("crosstest.shikibu_to_edda", "shikibu")
+@kinds
+async def test_edda_receives_an_event_that_shikibu_stored(cross_db, edda_app, kind):
+    event = an_event("crosstest.shikibu_to_edda", "shikibu", kind)
     instance_id = await edda_waits(cross_db, event["type"])
     out = await run_cli(
         ruby_cmd(cross_db, "post-event", f"--event={json.dumps(event)}", "--timeout=60"),
@@ -361,8 +390,9 @@ async def test_edda_receives_an_event_that_shikibu_stored(cross_db, edda_app):
 
 @requires_go
 @requires_ruby
-async def test_go_receives_an_event_that_shikibu_stored(go_binary, cross_db):
-    event = an_event("crosstest.shikibu_to_go", "shikibu")
+@kinds
+async def test_go_receives_an_event_that_shikibu_stored(go_binary, cross_db, kind):
+    event = an_event("crosstest.shikibu_to_go", "shikibu", kind)
     async with waiter_cli(
         go_cmd(go_binary, cross_db, "wait-event", f"--event-type={event['type']}", "--timeout=90")
     ) as waiter:
