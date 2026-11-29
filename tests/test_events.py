@@ -337,17 +337,21 @@ class TestMessageRecording:
             activity_id="receive_test.channel:1",
         )
 
-        # Deliver a message to the workflow
+        # Publish a message and deliver it to the workflow (a delivery
+        # records the oldest message pending for the wait)
         message_data = {
             "order_id": "ORDER-789",
             "payment_id": "PAY-123",
             "amount": 199.99,
         }
+        message_id = await sqlite_storage.publish_to_channel(
+            "test.channel", message_data, {"source": "test-service"}
+        )
 
         result = await sqlite_storage.deliver_channel_message(
             instance_id=workflow_instance,
             channel="test.channel",
-            message_id="test-msg-001",
+            message_id=message_id,
             data=message_data,
             metadata={"source": "test-service"},
             worker_id="worker-1",

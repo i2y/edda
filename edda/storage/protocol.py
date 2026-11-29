@@ -1389,27 +1389,39 @@ class StorageProtocol(Protocol):
         worker_id: str,
     ) -> dict[str, Any] | None:
         """
-        Deliver a channel message to a waiting workflow.
+        Deliver to a workflow waiting on channel the oldest message it may
+        receive now (SEMANTICS §3).
 
         Uses Lock-First pattern:
         1. Acquire lock on the workflow instance
-        2. Record message to history
-        3. Clear waiting state / update cursor / claim message
-        4. Update status to 'running'
-        5. Release lock
+        2. Pick the oldest message the instance may receive now on the
+           channels its wait is registered on (wait_event waits on two): the
+           first after its cursor (broadcast, direct), or the first it can
+           claim (competing); across the channels the smaller id first
+        3. Record that message to history
+        4. Clear waiting state / update cursor / consume the competing message
+        5. Update status to 'running'
+        6. Release lock
+
+        The message whose publish prompted the delivery (message_id, data,
+        metadata) is not necessarily the one delivered: the wakes of two
+        publishes run in either order, and delivering the later message first
+        would move the cursor past the earlier one.
 
         Args:
             instance_id: Target workflow instance ID
-            channel: Channel name
-            message_id: Message ID being delivered
-            data: Message payload
-            metadata: Message metadata
+            channel: A channel the instance waits on
+            message_id: The message whose publish prompted the delivery
+            data: Its payload
+            metadata: Its metadata
             worker_id: Worker ID for locking
 
         Returns:
             Dict with delivery info if successful:
-                {"instance_id": str, "workflow_name": str, "activity_id": str}
-            None if delivery failed (lock conflict, etc.)
+                {"instance_id": str, "workflow_name": str, "activity_id": str,
+                 "channel": str, "message_id": str} (the message delivered)
+            None if nothing was delivered (lock conflict, not waiting on
+            channel, nothing pending)
         """
         ...
 

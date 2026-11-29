@@ -21,6 +21,7 @@ from typing import Any
 from sqlalchemy import (
     CheckConstraint,
     Column,
+    ColumnElement,
     DateTime,
     ForeignKey,
     ForeignKeyConstraint,
@@ -4373,22 +4374,27 @@ class SQLAlchemyStorage:
         Must be called on the registration transaction session so the check
         and the wait registration are atomic.
         """
+        pending = await self._pending_condition(session, instance_id, channel, subscription)
+        result = await session.execute(select(ChannelMessage.id).where(pending).limit(1))
+        return result.scalar_one_or_none() is not None
+
+    async def _pending_condition(
+        self,
+        session: AsyncSession,
+        instance_id: str,
+        channel: str,
+        subscription: ChannelSubscription,
+    ) -> ColumnElement[bool]:
+        """The messages on channel that the subscription of instance_id may
+        receive now, as receive takes them: those after its cursor
+        (broadcast, which a direct channel is), or those that no fresh claim
+        of a different live instance hides (competing). Own claims stay
+        visible (replay drain), and stale or terminal-owner claims are
+        reclaimable."""
         if subscription.mode == "broadcast":
             cursor = await self._broadcast_cursor(session, subscription)
-            result = await session.execute(
-                select(ChannelMessage.id)
-                .where(
-                    and_(
-                        ChannelMessage.channel == channel,
-                        ChannelMessage.id > cursor,
-                    )
-                )
-                .limit(1)
-            )
-            return result.scalar_one_or_none() is not None
+            return and_(ChannelMessage.channel == channel, ChannelMessage.id > cursor)
 
-        # competing: same visibility rule as get_pending_channel_messages,
-        # a fresh claim by a different live instance hides the message.
         stale_before = datetime.now(UTC) - timedelta(seconds=CHANNEL_CLAIM_STALE_SECONDS)
         terminal_owners = select(WorkflowInstance.instance_id).where(
             WorkflowInstance.status.in_(["completed", "failed", "cancelled"])
@@ -4400,17 +4406,18 @@ class SQLAlchemyStorage:
                 ChannelMessageClaim.instance_id.not_in(terminal_owners),
             )
         )
-        result = await session.execute(
-            select(ChannelMessage.id)
-            .where(
-                and_(
-                    ChannelMessage.channel == channel,
-                    ChannelMessage.message_id.not_in(hidden_claims),
-                )
-            )
-            .limit(1)
+        return and_(
+            ChannelMessage.channel == channel,
+            ChannelMessage.message_id.not_in(hidden_claims),
         )
-        return result.scalar_one_or_none() is not None
+
+    @staticmethod
+    def _channel_message_data(msg: ChannelMessage) -> Any:
+        """A channel message's payload: bytes for a binary message, else the
+        JSON value."""
+        if msg.data_type == "binary":
+            return msg.data_binary
+        return json.loads(msg.data) if msg.data else {}
 
     async def requeue_channel_waits_with_pending(self) -> int:
         """Requeue 'waiting_for_message' workflows that have pending messages.
@@ -4509,45 +4516,12 @@ class SQLAlchemyStorage:
             if subscription is None:
                 return []
 
-            if subscription.mode == "broadcast":
-                # Get messages after cursor, in id order: the cursor is an id,
-                # and two messages can share a published_at second.
-                cursor = await self._broadcast_cursor(session, subscription)
-                msg_result = await session.execute(
-                    select(ChannelMessage)
-                    .where(
-                        and_(
-                            ChannelMessage.channel == channel,
-                            ChannelMessage.id > cursor,
-                        )
-                    )
-                    .order_by(ChannelMessage.id.asc())
-                )
-            else:  # competing
-                # Hidden only when a *different live* instance holds a fresh
-                # claim. Own claims stay visible (replay drain), and stale or
-                # terminal-owner claims are reclaimable.
-                stale_before = datetime.now(UTC) - timedelta(seconds=CHANNEL_CLAIM_STALE_SECONDS)
-                terminal_owners = select(WorkflowInstance.instance_id).where(
-                    WorkflowInstance.status.in_(["completed", "failed", "cancelled"])
-                )
-                hidden_claims = select(ChannelMessageClaim.message_id).where(
-                    and_(
-                        ChannelMessageClaim.instance_id != instance_id,
-                        ChannelMessageClaim.claimed_at >= stale_before,
-                        ChannelMessageClaim.instance_id.not_in(terminal_owners),
-                    )
-                )
-                msg_result = await session.execute(
-                    select(ChannelMessage)
-                    .where(
-                        and_(
-                            ChannelMessage.channel == channel,
-                            ChannelMessage.message_id.not_in(hidden_claims),
-                        )
-                    )
-                    .order_by(ChannelMessage.id.asc())
-                )
+            # In id order: the cursor is an id, and two messages can share a
+            # published_at second.
+            pending = await self._pending_condition(session, instance_id, channel, subscription)
+            msg_result = await session.execute(
+                select(ChannelMessage).where(pending).order_by(ChannelMessage.id.asc())
+            )
 
             messages = msg_result.scalars().all()
             return [
@@ -4555,11 +4529,7 @@ class SQLAlchemyStorage:
                     "id": msg.id,
                     "message_id": msg.message_id,
                     "channel": msg.channel,
-                    "data": (
-                        msg.data_binary
-                        if msg.data_type == "binary"
-                        else json.loads(msg.data) if msg.data else {}
-                    ),
+                    "data": self._channel_message_data(msg),
                     "metadata": json.loads(msg.message_metadata) if msg.message_metadata else {},
                     "published_at": msg.published_at.isoformat() if msg.published_at else None,
                 }
@@ -4589,50 +4559,53 @@ class SQLAlchemyStorage:
         """
         session = self._get_session_for_operation()
         async with self._session_scope(session) as session:
-            # Lock the message row first. A concurrent claimer then waits for
-            # this transaction and finds the message gone once it was
-            # consumed, instead of waiting on an uncommitted claim and failing
-            # its FK check (which aborts an enclosing PostgreSQL transaction;
-            # MySQL deadlocks).
-            if not await self._lock_message_row(session, message_id):
-                await self._commit_if_not_in_transaction(session)
-                return False
-
-            now = datetime.now(UTC)
-            stale_before = now - timedelta(seconds=CHANNEL_CLAIM_STALE_SECONDS)
-            terminal_owners = select(WorkflowInstance.instance_id).where(
-                WorkflowInstance.status.in_(["completed", "failed", "cancelled"])
-            )
-
-            # Takeover path: same instance (idempotent), stale, or dead owner
-            result = await session.execute(
-                update(ChannelMessageClaim)
-                .where(
-                    and_(
-                        ChannelMessageClaim.message_id == message_id,
-                        or_(
-                            ChannelMessageClaim.instance_id == instance_id,
-                            ChannelMessageClaim.claimed_at < stale_before,
-                            ChannelMessageClaim.instance_id.in_(terminal_owners),
-                        ),
-                    )
-                )
-                .values(instance_id=instance_id, claimed_at=now)
-            )
-            if result.rowcount and result.rowcount > 0:  # type: ignore[attr-defined]
-                await self._commit_if_not_in_transaction(session)
-                return True
-
-            # Fresh claim; an existing (live) claim keeps the message
-            claimed = await self._insert_unless_exists(
-                session,
-                "INSERT INTO channel_message_claims (message_id, instance_id, claimed_at) "
-                "VALUES (:m, :i, :c)",
-                "message_id",
-                {"m": message_id, "i": instance_id, "c": self._ts_param(now)},
-            )
+            claimed = await self._claim_message(session, message_id, instance_id)
             await self._commit_if_not_in_transaction(session)
             return claimed
+
+    async def _claim_message(
+        self, session: AsyncSession, message_id: str, instance_id: str
+    ) -> bool:
+        """claim_channel_message on session, without committing."""
+        # Lock the message row first. A concurrent claimer then waits for this
+        # transaction and finds the message gone once it was consumed, instead
+        # of waiting on an uncommitted claim and failing its FK check (which
+        # aborts an enclosing PostgreSQL transaction; MySQL deadlocks).
+        if not await self._lock_message_row(session, message_id):
+            return False
+
+        now = datetime.now(UTC)
+        stale_before = now - timedelta(seconds=CHANNEL_CLAIM_STALE_SECONDS)
+        terminal_owners = select(WorkflowInstance.instance_id).where(
+            WorkflowInstance.status.in_(["completed", "failed", "cancelled"])
+        )
+
+        # Takeover path: same instance (idempotent), stale, or dead owner
+        result = await session.execute(
+            update(ChannelMessageClaim)
+            .where(
+                and_(
+                    ChannelMessageClaim.message_id == message_id,
+                    or_(
+                        ChannelMessageClaim.instance_id == instance_id,
+                        ChannelMessageClaim.claimed_at < stale_before,
+                        ChannelMessageClaim.instance_id.in_(terminal_owners),
+                    ),
+                )
+            )
+            .values(instance_id=instance_id, claimed_at=now)
+        )
+        if result.rowcount and result.rowcount > 0:  # type: ignore[attr-defined]
+            return True
+
+        # Fresh claim; an existing (live) claim keeps the message
+        return await self._insert_unless_exists(
+            session,
+            "INSERT INTO channel_message_claims (message_id, instance_id, claimed_at) "
+            "VALUES (:m, :i, :c)",
+            "message_id",
+            {"m": message_id, "i": instance_id, "c": self._ts_param(now)},
+        )
 
     async def _lock_message_row(self, session: AsyncSession, message_id: str) -> bool:
         """Lock a channel message row (PostgreSQL/MySQL: FOR UPDATE; SQLite
@@ -4862,25 +4835,41 @@ class SQLAlchemyStorage:
         instance_id: str,
         channel: str,
         message_id: str,
-        data: dict[str, Any] | bytes,
-        metadata: dict[str, Any],
+        # The protocol's parameters: the delivery reads the message it
+        # delivers from the channel.
+        data: dict[str, Any] | bytes,  # noqa: ARG002
+        metadata: dict[str, Any],  # noqa: ARG002
         worker_id: str,
     ) -> dict[str, Any] | None:
         """
-        Deliver a channel message to a waiting workflow.
+        Deliver to a workflow waiting on channel the oldest message it may
+        receive now (SEMANTICS §3), using the Lock-First pattern.
 
-        Uses Lock-First pattern for distributed safety.
+        Under the instance lock, the delivery picks the message on every
+        channel the wait is registered on (wait_event waits on two): the
+        first after the cursor (broadcast, which a direct channel is), or the
+        first the instance can claim (competing). Across the channels the
+        smaller id comes first, as receive takes them. The message whose
+        publish prompted the delivery (message_id, data, metadata) plays no
+        part: the wakes of two publishes run after their commits, in either
+        order, and delivering the later message first would move the cursor
+        past the earlier one (which the earlier one's wake, coming once the
+        instance waits again, would move back). Nothing is delivered when
+        nothing is pending, and a cursor only moves forward.
 
         Args:
             instance_id: Target workflow instance ID
-            channel: Channel name
-            message_id: Message ID being delivered
-            data: Message payload
-            metadata: Message metadata
-            worker_id: Worker ID for locking
+            channel: A channel the instance waits on
+            message_id: The message whose publish prompted the delivery
+            data: Its payload (not used)
+            metadata: Its metadata (not used)
+            worker_id: Lock holder identity for the Lock-First pattern
 
         Returns:
-            Delivery info if successful, None if failed
+            Delivery info (instance_id, workflow_name, activity_id, and the
+            channel and message_id of the message delivered), or None when the
+            lock was not acquired, the instance does not wait on channel, or
+            nothing is pending for its wait
         """
         try:
             # Try to acquire lock
@@ -4891,147 +4880,23 @@ class SQLAlchemyStorage:
             try:
                 async with self.engine.begin() as conn:
                     session = AsyncSession(bind=conn, expire_on_commit=False)
-
-                    # Get subscription info
-                    result = await session.execute(
-                        select(ChannelSubscription).where(
-                            and_(
-                                ChannelSubscription.instance_id == instance_id,
-                                ChannelSubscription.channel == channel,
-                            )
-                        )
+                    delivery = await self._deliver_oldest_message(
+                        session, instance_id, channel, worker_id
                     )
-                    subscription = result.scalar_one_or_none()
-
-                    if subscription is None or subscription.activity_id is None:
-                        logger.debug(f"No waiting subscription for {instance_id} on {channel}")
+                    if delivery is None:
+                        # Nothing delivered: undo the flip out of waiting and
+                        # any claim it made.
+                        await conn.rollback()
+                        logger.debug(f"Nothing delivered to {instance_id} for {message_id}")
                         return None
-
-                    activity_id = subscription.activity_id
-
-                    # Get instance info for return value
-                    result = await session.execute(
-                        select(WorkflowInstance.workflow_name).where(
-                            WorkflowInstance.instance_id == instance_id
-                        )
-                    )
-                    row = result.one_or_none()
-                    if row is None:
-                        return None
-                    workflow_name = row[0]
-
-                    # Competing: lock the message row before claiming it. A
-                    # message another subscriber consumed meanwhile is gone,
-                    # and nothing is delivered.
-                    if subscription.mode != "broadcast" and not await self._lock_message_row(
-                        session, message_id
-                    ):
-                        logger.debug(f"Message {message_id} already consumed; not delivered")
-                        return None
-
-                    # Deliver only into a registered wait: flip the instance
-                    # out of waiting_for_message before writing anything. A
-                    # subscriber that is not waiting (requeued, resumed,
-                    # cancelled) keeps the message pending for its next
-                    # receive instead of recording it under an id that no
-                    # receive reads. The flip also proves this delivery holds
-                    # the instance lock, in the transaction that records the
-                    # message (claim, history and delete commit together).
-                    current_time = datetime.now(UTC)
-                    flipped = await session.execute(
-                        update(WorkflowInstance)
-                        .where(
-                            and_(
-                                WorkflowInstance.instance_id == instance_id,
-                                WorkflowInstance.status == "waiting_for_message",
-                                WorkflowInstance.locked_by == worker_id,
-                            )
-                        )
-                        .values(
-                            status="running",
-                            updated_at=current_time,
-                        )
-                    )
-                    if not flipped.rowcount:  # type: ignore[attr-defined]
-                        logger.debug(f"{instance_id} is not waiting on {channel}; not delivered")
-                        return None
-
-                    # Prepare message data for history (JSON; bytes base64-encoded).
-                    # Use "id" key to match what context.py expects when loading history
-                    from edda.channels import _message_history_fields
-
-                    message_result = {
-                        "id": message_id,
-                        "channel": channel,
-                        **_message_history_fields(data),
-                        "metadata": metadata,
-                        "published_at": current_time.isoformat(),
-                    }
-
-                    # Record to history
-                    history = WorkflowHistory(
-                        instance_id=instance_id,
-                        activity_id=activity_id,
-                        event_type="ChannelMessageReceived",
-                        data_type="json",
-                        event_data=json.dumps(message_result),
-                        event_data_binary=None,
-                    )
-                    session.add(history)
-
-                    # Handle mode-specific logic
-                    if subscription.mode == "broadcast":
-                        # Get message internal id to update cursor
-                        result = await session.execute(
-                            select(ChannelMessage.id).where(ChannelMessage.message_id == message_id)
-                        )
-                        msg_row = result.one_or_none()
-                        if msg_row:
-                            subscription.cursor_message_id = msg_row[0]
-                            await self._save_durable_cursor(
-                                session, instance_id, channel, msg_row[0]
-                            )
-                    else:  # competing
-                        # Claim and delete the message
-                        claim = ChannelMessageClaim(
-                            message_id=message_id,
-                            instance_id=instance_id,
-                        )
-                        session.add(claim)
-
-                        # Delete the message (competing mode consumes it)
-                        await session.execute(
-                            delete(ChannelMessage).where(ChannelMessage.message_id == message_id)
-                        )
-
-                    # Clear waiting state, on every subscription the wait is
-                    # registered on (wait_event waits on two channels)
-                    subscription.activity_id = None
-                    subscription.timeout_at = None
-                    await session.execute(
-                        update(ChannelSubscription)
-                        .where(
-                            and_(
-                                ChannelSubscription.instance_id == instance_id,
-                                ChannelSubscription.activity_id == activity_id,
-                            )
-                        )
-                        .values(activity_id=None, timeout_at=None)
-                    )
-
                     await session.commit()
 
                 # Send NOTIFY for workflow resumable
                 await self._send_notify(
                     "workflow_resumable",
-                    {"wf_id": instance_id, "wf_name": workflow_name},
+                    {"wf_id": instance_id, "wf_name": delivery["workflow_name"]},
                 )
-
-                return {
-                    "instance_id": instance_id,
-                    "workflow_name": workflow_name,
-                    "activity_id": activity_id,
-                }
+                return delivery
 
             finally:
                 # Always release lock
@@ -5040,6 +4905,167 @@ class SQLAlchemyStorage:
         except Exception as e:
             logger.error(f"Error delivering channel message: {e}")
             return None
+
+    async def _deliver_oldest_message(
+        self, session: AsyncSession, instance_id: str, channel: str, worker_id: str
+    ) -> dict[str, Any] | None:
+        """The transaction of deliver_channel_message: flip the instance out
+        of its wait, record the oldest message the wait may take now, and
+        consume it. Returns None when nothing is delivered (the caller rolls
+        the transaction back)."""
+        # Get subscription info
+        result = await session.execute(
+            select(ChannelSubscription).where(
+                and_(
+                    ChannelSubscription.instance_id == instance_id,
+                    ChannelSubscription.channel == channel,
+                )
+            )
+        )
+        subscription = result.scalar_one_or_none()
+
+        if subscription is None or subscription.activity_id is None:
+            logger.debug(f"No waiting subscription for {instance_id} on {channel}")
+            return None
+
+        activity_id = subscription.activity_id
+
+        # Get instance info for return value
+        result = await session.execute(
+            select(WorkflowInstance.workflow_name).where(
+                WorkflowInstance.instance_id == instance_id
+            )
+        )
+        row = result.one_or_none()
+        if row is None:
+            return None
+        workflow_name = row[0]
+
+        # Deliver only into a registered wait: flip the instance out of
+        # waiting_for_message before writing anything. A subscriber that is
+        # not waiting (requeued, resumed, cancelled) keeps its messages
+        # pending for its next receive instead of having one recorded under
+        # an id that no receive reads. The flip also proves this delivery
+        # holds the instance lock, in the transaction that records the
+        # message (claim, history and delete commit together).
+        current_time = datetime.now(UTC)
+        flipped = await session.execute(
+            update(WorkflowInstance)
+            .where(
+                and_(
+                    WorkflowInstance.instance_id == instance_id,
+                    WorkflowInstance.status == "waiting_for_message",
+                    WorkflowInstance.locked_by == worker_id,
+                )
+            )
+            .values(
+                status="running",
+                updated_at=current_time,
+            )
+        )
+        if not flipped.rowcount:  # type: ignore[attr-defined]
+            logger.debug(f"{instance_id} is not waiting on {channel}; not delivered")
+            return None
+
+        # The message: the oldest the wait may take now on the subscriptions
+        # it is registered on. A broadcast subscription offers the first
+        # message after its cursor; a competing one, the messages it may
+        # claim, which are claimed here in id order until one claim succeeds.
+        result = await session.execute(
+            select(ChannelSubscription).where(
+                and_(
+                    ChannelSubscription.instance_id == instance_id,
+                    ChannelSubscription.activity_id == activity_id,
+                )
+            )
+        )
+        candidates: list[tuple[ChannelMessage, ChannelSubscription]] = []
+        for wait_subscription in result.scalars().all():
+            pending = await self._pending_condition(
+                session, instance_id, wait_subscription.channel, wait_subscription
+            )
+            query = select(ChannelMessage).where(pending).order_by(ChannelMessage.id.asc())
+            if wait_subscription.mode == "broadcast":
+                query = query.limit(1)
+            for message in (await session.execute(query)).scalars().all():
+                candidates.append((message, wait_subscription))
+        candidates.sort(key=lambda candidate: candidate[0].id)
+
+        delivered: tuple[ChannelMessage, ChannelSubscription] | None = None
+        for message, wait_subscription in candidates:
+            if wait_subscription.mode != "broadcast" and not await self._claim_message(
+                session, message.message_id, instance_id
+            ):
+                continue  # another live instance holds a fresh claim on it, or it is gone
+            delivered = (message, wait_subscription)
+            break
+        if delivered is None:
+            logger.debug(f"Nothing pending for the wait of {instance_id}; not delivered")
+            return None
+        message, wait_subscription = delivered
+        message_row_id = message.id
+        message_uuid = message.message_id
+        message_channel = message.channel
+
+        # Prepare message data for history (JSON; bytes base64-encoded).
+        # Use "id" key to match what context.py expects when loading history
+        from edda.channels import _message_history_fields
+
+        message_result = {
+            "id": message_uuid,
+            "channel": message_channel,
+            **_message_history_fields(self._channel_message_data(message)),
+            "metadata": json.loads(message.message_metadata) if message.message_metadata else {},
+            "published_at": current_time.isoformat(),
+        }
+
+        # Record to history
+        history = WorkflowHistory(
+            instance_id=instance_id,
+            activity_id=activity_id,
+            event_type="ChannelMessageReceived",
+            data_type="json",
+            event_data=json.dumps(message_result),
+            event_data_binary=None,
+        )
+        session.add(history)
+
+        # Handle mode-specific logic
+        if wait_subscription.mode == "broadcast":
+            # The message is the first after the cursor: the cursor moves
+            # forward to it.
+            wait_subscription.cursor_message_id = message_row_id
+            await self._save_durable_cursor(session, instance_id, message_channel, message_row_id)
+        else:  # competing
+            # Competing mode consumes the message: delete the claim made
+            # above, then the message.
+            await session.execute(
+                delete(ChannelMessageClaim).where(ChannelMessageClaim.message_id == message_uuid)
+            )
+            await session.execute(
+                delete(ChannelMessage).where(ChannelMessage.message_id == message_uuid)
+            )
+
+        # Clear waiting state, on every subscription the wait is registered
+        # on (wait_event waits on two channels)
+        await session.execute(
+            update(ChannelSubscription)
+            .where(
+                and_(
+                    ChannelSubscription.instance_id == instance_id,
+                    ChannelSubscription.activity_id == activity_id,
+                )
+            )
+            .values(activity_id=None, timeout_at=None)
+        )
+
+        return {
+            "instance_id": instance_id,
+            "workflow_name": workflow_name,
+            "activity_id": activity_id,
+            "channel": message_channel,
+            "message_id": message_uuid,
+        }
 
     async def cleanup_old_channel_messages(self, older_than_days: int = 7) -> int:
         """

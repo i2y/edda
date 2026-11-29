@@ -782,6 +782,10 @@ async def _wake_waiting_subscribers(
     """
     Wake up subscribers waiting on a channel.
 
+    Each delivery records the oldest message its subscriber may receive now,
+    which need not be this one: the wakes of two publishes run in either
+    order, each after its own commit.
+
     Args:
         storage: Storage backend
         channel: Channel name
