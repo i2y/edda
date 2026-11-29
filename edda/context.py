@@ -539,10 +539,12 @@ class WorkflowContext:
             if self.lock_id is not None:
                 await self.storage.prove_lock(self.instance_id, self.lock_id)
             yield
+            # A commit that fails (a transaction that lost a deadlock refuses
+            # it) is rolled back as well, ending the transaction.
+            await self.storage.commit_transaction()
         except BaseException:
             await self.storage.rollback_transaction()
             raise
-        await self.storage.commit_transaction()
 
     async def _run_step(
         self, name: str, fn: Callable[[], Awaitable[T]], *, effect: bool = False

@@ -30,7 +30,8 @@ from edda.storage.sqlalchemy_storage import is_write_conflict
 
 F = TypeVar("F", bound=Callable[..., Any])
 
-# SQLite write conflicts an attempt is restarted for, without counting a retry.
+# Write conflicts an attempt is restarted for, without counting a retry: SQLite's
+# busy errors, and PostgreSQL and MySQL deadlocks (is_write_conflict).
 _MAX_CONFLICT_RESTARTS = 10
 
 
@@ -351,8 +352,21 @@ class Activity:
             else:
                 # Run sync function in thread pool to avoid blocking
                 result = await anyio.to_thread.run_sync(self.func, ctx, *args, **kwargs)
+        except Exception as error:
+            # A channel insert the body ran lost a deadlock, which ended the
+            # attempt's transaction: the attempt runs again in a new one,
+            # whatever the body raised after it.
+            conflict = ctx.storage.transaction_conflict()
+            if conflict is not None and conflict is not error:
+                raise conflict from error
+            raise
         finally:
             ctx._activity_depth -= 1
+
+        # ... also when the body went on without raising the error.
+        conflict = ctx.storage.transaction_conflict()
+        if conflict is not None:
+            raise conflict
 
         if mark_recording is not None:
             mark_recording()

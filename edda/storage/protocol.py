@@ -105,6 +105,18 @@ class StorageProtocol(Protocol):
         """
         ...
 
+    def transaction_conflict(self) -> BaseException | None:
+        """
+        The deadlock that ended the current transaction, or None.
+
+        A channel insert that loses a deadlock in a transaction (PostgreSQL,
+        MySQL; SEMANTICS §3) ends the transaction and raises the error; the
+        transaction then refuses every later storage call and its commit.
+        An activity attempt whose body went on without passing the error up
+        finds it here and runs again in a new transaction.
+        """
+        ...
+
     def register_post_commit_callback(self, callback: Callable[[], Awaitable[None]]) -> None:
         """
         Register a callback to be executed after the current transaction commits.

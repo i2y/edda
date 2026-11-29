@@ -59,6 +59,42 @@ OUTBOX_CLAIM_STALE_SECONDS = 300
 # returns it to 'open' (orphaned by a crashed claimant).
 TASK_CLAIM_STALE_SECONDS = 300
 
+# The insert lock of a channel (SEMANTICS §3, see _lock_channel), held until
+# the transaction that took it ends. PostgreSQL: a transaction-scoped advisory
+# lock whose key the server computes from the channel name, so romancy and
+# shikibu take the same lock with the same SQL. MySQL: the exclusive lock on
+# the channel's row of channel_publish_locks (MySQL has no transaction-scoped
+# advisory lock: GET_LOCK belongs to the session). SQLite: none.
+_PG_CHANNEL_LOCK = (
+    "SELECT pg_advisory_xact_lock(hashtextextended('durax:channel:' || CAST(:c AS text), 0))"
+)
+_MYSQL_CHANNEL_LOCK = (
+    "INSERT INTO channel_publish_locks (channel) VALUES (:c) "
+    "ON DUPLICATE KEY UPDATE channel = channel"
+)
+
+# How many short transactions one insert outside a transaction runs on MySQL
+# when it is a deadlock victim (see _insert_in_own_transaction).
+MAX_CHANNEL_INSERT_ATTEMPTS = 5
+
+# How many monitors one transaction of the DOWN sweep consumes, and how many
+# such transactions one sweep runs (the next sweep continues). Each DOWN takes
+# the insert lock of its channel, and PostgreSQL keeps advisory locks in a
+# shared table of fixed size (max_locks_per_transaction x max_connections):
+# one transaction for thousands of watchers would run out of it, and fail on
+# every sweep after.
+DOWN_SWEEP_BATCH = 100
+DOWN_SWEEP_MAX_BATCHES = 100
+
+# How many insert lock rows of channels without a message one message cleanup
+# removes (MySQL).
+CHANNEL_LOCK_CLEANUP_BATCH = 1000
+
+# PostgreSQL's deadlock_detected (SQLSTATE 40P01) and MySQL's ER_LOCK_DEADLOCK.
+_PG_DEADLOCK_DETECTED = "40P01"
+_MYSQL_LOCK_DEADLOCK = 1213
+_MYSQL_DRIVER_MODULES = ("pymysql", "aiomysql", "asyncmy", "MySQLdb")
+
 # Terminal workflow statuses. They are absorbing: no fenced write moves an
 # instance out of them.
 _TERMINAL_STATUSES = ("completed", "failed", "cancelled")
@@ -117,12 +153,31 @@ def _pin_at_checkout(listener: Callable[[Any, Any], None]) -> Callable[[Any, Any
     return pin
 
 
-def is_write_conflict(error: BaseException | None) -> bool:
-    """Whether the error is SQLite's SQLITE_BUSY / SQLITE_BUSY_SNAPSHOT.
+def _is_deadlock(error: BaseException) -> bool:
+    """Whether a driver error reports that the database chose its transaction
+    as the victim of a deadlock (PostgreSQL 40P01, MySQL 1213)."""
+    if _PG_DEADLOCK_DETECTED in (getattr(error, "sqlstate", None), getattr(error, "pgcode", None)):
+        return True
+    if type(error).__module__.split(".")[0] in _MYSQL_DRIVER_MODULES:
+        return bool(error.args and error.args[0] == _MYSQL_LOCK_DEADLOCK)
+    return False
 
-    A transaction that read before it wrote fails at once with it when another
-    connection wrote in between, and any write fails with it once
-    busy_timeout is spent. The attempt can simply run again.
+
+def is_write_conflict(error: BaseException | None) -> bool:
+    """Whether the error ended its transaction in a lost race for a lock.
+    Waiting inside the transaction cannot help: the attempt can only be
+    rolled back and run again from the start, in a new transaction.
+
+    SQLite: SQLITE_BUSY / SQLITE_BUSY_SNAPSHOT. A transaction that read before
+    it wrote fails at once with it when another connection wrote in between,
+    and any write fails with it once busy_timeout is spent.
+
+    PostgreSQL and MySQL: the database chose the transaction as the victim of
+    a deadlock (40P01, 1213) and aborted it (MySQL rolls it back). Inserts
+    into channel_messages take their channel's insert lock until the
+    transaction ends (SEMANTICS §3), so a transaction that publishes to two
+    channels deadlocks with one that publishes to them in the other order.
+    Run again, the victim waits for the other one's commit instead.
     """
     seen: set[int] = set()
     while error is not None and id(error) not in seen:
@@ -132,6 +187,8 @@ def is_write_conflict(error: BaseException | None) -> bool:
             if code is not None:
                 return bool((code & 0xFF) == sqlite3.SQLITE_BUSY)
             return "database is locked" in str(error)
+        if _is_deadlock(error):
+            return True
         error = getattr(error, "orig", None) or error.__cause__ or error.__context__
     return False
 
@@ -685,6 +742,10 @@ class TransactionContext:
     post_commit_callbacks: list[Callable[[], Awaitable[None]]] = field(default_factory=list)
     """Callbacks to execute after successful top-level commit"""
 
+    conflict: BaseException | None = None
+    """The deadlock that ended the transaction (_end_on_conflict), which then
+    refuses every later storage call and its commit"""
+
 
 # Context variable for transaction state (asyncio-safe)
 _transaction_context: ContextVar[TransactionContext | None] = ContextVar(
@@ -1091,6 +1152,9 @@ class SQLAlchemyStorage:
         # Check for transaction context session
         ctx = _transaction_context.get()
         if ctx is not None and ctx.session is not None:
+            if ctx.conflict is not None:
+                # The transaction ended in a deadlock (_end_on_conflict)
+                raise ctx.conflict
             return ctx.session
 
         # Otherwise create new session
@@ -1233,6 +1297,8 @@ class SQLAlchemyStorage:
         using savepoints. This is asyncio-safe using ContextVar.
         """
         ctx = _transaction_context.get()
+        if ctx is not None and ctx.conflict is not None:
+            raise ctx.conflict  # the enclosing transaction ended in a deadlock
 
         if ctx is None:
             # First transaction - create new context with session
@@ -1282,6 +1348,11 @@ class SQLAlchemyStorage:
         ctx = _transaction_context.get()
         if ctx is None or ctx.depth == 0:
             raise RuntimeError("Not in a transaction")
+        if ctx.conflict is not None:
+            # Rolled back when it lost a deadlock (_end_on_conflict): refused,
+            # without the post-commit callbacks. The caller's
+            # rollback_transaction ends it.
+            raise ctx.conflict
 
         # Capture callbacks before any state changes
         callbacks_to_execute: list[Callable[[], Awaitable[None]]] = []
@@ -1328,9 +1399,11 @@ class SQLAlchemyStorage:
             await ctx.session.rollback()  # type: ignore[union-attr]
             await ctx.session.close()  # type: ignore[union-attr]
         else:
-            # Nested transaction - rollback the savepoint
+            # Nested transaction - rollback the savepoint (gone with the whole
+            # transaction after a deadlock)
             nested_tx = ctx.savepoint_stack.pop()
-            await nested_tx.rollback()
+            if ctx.conflict is None:
+                await nested_tx.rollback()
             logger.debug(f"Rolled back nested transaction (savepoint) at depth={ctx.depth}")
 
         ctx.depth -= 1
@@ -1348,6 +1421,16 @@ class SQLAlchemyStorage:
         """
         ctx = _transaction_context.get()
         return ctx is not None and ctx.depth > 0
+
+    def transaction_conflict(self) -> BaseException | None:
+        """The deadlock that ended the current transaction, or None.
+
+        A channel insert that loses a deadlock in a transaction ends it
+        (_end_on_conflict) and raises the error. Code that went on without
+        passing it up finds it here: an activity attempt then runs again.
+        """
+        ctx = _transaction_context.get()
+        return ctx.conflict if ctx is not None else None
 
     def register_post_commit_callback(self, callback: Callable[[], Awaitable[None]]) -> None:
         """
@@ -3692,20 +3775,49 @@ class SQLAlchemyStorage:
         Publish a DOWN message to each monitor channel whose target is in a
         terminal status and remove the monitor rows, then free the
         actor_names bindings of every terminated instance, monitored or not
-        -- all in one transaction (leader sweep, safe to run repeatedly).
+        (leader sweep, safe to run repeatedly).
+
+        One transaction consumes up to DOWN_SWEEP_BATCH monitors, the oldest
+        first, each with its DOWN under the channel's insert lock, and frees
+        the names of their targets with them; a sweep runs at most
+        DOWN_SWEEP_MAX_BATCHES of them, and the next sweep continues.
 
         A monitor row is deleted before its DOWN is published and only the
         delete that removed it publishes, so overlapping sweeps emit each
         DOWN exactly once. Returns the number of notifications emitted.
         """
-        session = self._get_session_for_operation(is_lock_operation=True)
-        async with self._session_scope(session) as session:
+        emitted = 0
+        for _ in range(DOWN_SWEEP_MAX_BATCHES):
+            sent, full = await self._emit_actor_down_batch()
+            emitted += sent
+            if not full:
+                break
+        # A terminated actor's names are freed whether or not anyone monitored it.
+        async with AsyncSession(self.engine, expire_on_commit=False) as session, session.begin():
+            await session.execute(
+                text(
+                    "DELETE FROM actor_names WHERE instance_id IN ("
+                    "SELECT instance_id FROM workflow_instances "
+                    "WHERE status IN ('completed', 'failed', 'cancelled'))"
+                )
+            )
+        return emitted
+
+    async def _emit_actor_down_batch(self) -> tuple[int, bool]:
+        """One transaction of the DOWN sweep: consume up to DOWN_SWEEP_BATCH
+        monitors of terminated targets, each with its DOWN, and free the
+        names of their targets. Returns the DOWNs sent and whether it found a
+        whole batch (more may wait)."""
+        async with AsyncSession(self.engine, expire_on_commit=False) as session, session.begin():
+            # The oldest monitors first: overlapping sweeps take the monitors,
+            # and the channel locks after them, in the same order.
             result = await session.execute(
                 text(
                     "SELECT m.id, m.target_instance_id, m.channel, w.status "
                     "FROM actor_monitors m "
                     "JOIN workflow_instances w ON w.instance_id = m.target_instance_id "
-                    "WHERE w.status IN ('completed', 'failed', 'cancelled')"
+                    "WHERE w.status IN ('completed', 'failed', 'cancelled') "
+                    f"ORDER BY m.id LIMIT {DOWN_SWEEP_BATCH}"
                 )
             )
             monitors = result.all()
@@ -3718,6 +3830,7 @@ class SQLAlchemyStorage:
                 if deleted.rowcount != 1:  # type: ignore[attr-defined]
                     continue  # another sweep emitted this DOWN
                 payload = json.dumps({"type": "DOWN", "actor": target_id, "status": status})
+                await self._lock_channel(session, channel)
                 await session.execute(
                     text(
                         "INSERT INTO channel_messages (channel, message_id, data_type, data) "
@@ -3726,15 +3839,14 @@ class SQLAlchemyStorage:
                     {"c": channel, "m": str(uuid.uuid4()), "d": payload},
                 )
                 emitted += 1
-            await session.execute(
-                text(
-                    "DELETE FROM actor_names WHERE instance_id IN ("
-                    "SELECT instance_id FROM workflow_instances "
-                    "WHERE status IN ('completed', 'failed', 'cancelled'))"
+            # A watcher that sees a DOWN finds the target's names free (a
+            # restarted child registers its name again): they are freed with
+            # the first batch that sends a DOWN for the target.
+            for target_id in sorted({row[1] for row in monitors}):
+                await session.execute(
+                    text("DELETE FROM actor_names WHERE instance_id = :i"), {"i": target_id}
                 )
-            )
-            await session.commit()
-            return emitted
+        return emitted, len(monitors) == DOWN_SWEEP_BATCH
 
     # -------------------------------------------------------------------------
     # Capability Methods
@@ -4033,6 +4145,110 @@ class SQLAlchemyStorage:
     # Channel-based Message Queue Methods
     # -------------------------------------------------------------------------
 
+    # Channel insert locks (SEMANTICS §3, §9).
+    #
+    # channel_messages.id is assigned when a row is inserted, and PostgreSQL
+    # and MySQL transactions commit in any order. Readers move a position over
+    # the ids of a channel: a delivery cursor (a broadcast subscription, the
+    # direct-channel mailbox), the cursor a subscription starts at (the
+    # channel's MAX(id)), the row id a read_channel_after caller keeps. Were
+    # transaction A to take id 5 and B id 6 on one channel, B to commit, a
+    # reader to take 6 and move past it, and A to commit then, 5 would never
+    # be read.
+    #
+    # So every insert into channel_messages first takes its channel's insert
+    # lock in its transaction, which keeps it until it commits or rolls back;
+    # an insert outside a transaction runs in a short transaction of its own.
+    # An inserter takes an id of a channel only after every earlier inserter
+    # of the channel has ended, and the database makes a commit visible
+    # before it releases its locks: what a reader sees of a channel is a
+    # prefix of its ids. Readers take no lock. SQLite needs none: one
+    # connection writes at a time and keeps the write lock until it commits.
+    #
+    # Publishers to one channel wait for each other's commits. A transaction
+    # that publishes to two channels can deadlock with one that publishes to
+    # them in the other order: the database aborts one (is_write_conflict),
+    # and an activity attempt that it aborts runs again in a new transaction.
+    # A step (a workflow-level publish, send_to, post_task) that it aborts
+    # ends the run, which a later run replays.
+
+    async def _lock_channel(self, session: AsyncSession, channel: str) -> None:
+        """Take the insert lock of channel in session's transaction, until the
+        transaction ends (PostgreSQL, MySQL; SQLite needs none)."""
+        dialect = self.engine.dialect.name
+        if dialect == "postgresql":
+            await session.execute(text(_PG_CHANNEL_LOCK), {"c": channel})
+        elif dialect == "mysql":
+            # A row may be deleted at any time (_cleanup_channel_publish_locks):
+            # the delete waits for the transaction that holds it, and the next
+            # inserter creates it again.
+            await session.execute(text(_MYSQL_CHANNEL_LOCK), {"c": channel})
+
+    async def _insert_into_channel(self, session: AsyncSession, message: ChannelMessage) -> None:
+        """Insert message on session under its channel's insert lock: the lock
+        first, then the row, which gets its id under the lock. On the
+        transaction context's session, a deadlock ends the transaction
+        (_end_on_conflict). SQLite takes no lock, and the row is inserted at
+        the session's next flush, as before the lock."""
+        managed = self._is_managed_session(session)
+        try:
+            await self._lock_channel(session, message.channel)
+            session.add(message)
+            if self.engine.dialect.name != "sqlite":
+                await session.flush()
+        except Exception as error:
+            if managed:
+                await self._end_on_conflict(error)
+            raise
+
+    async def _end_on_conflict(self, error: BaseException) -> None:
+        """End the current transaction when error, the error of a channel
+        insert run in it, is a deadlock (PostgreSQL, MySQL). The database has
+        given the transaction up already: PostgreSQL aborted it, and MySQL
+        rolled it back, after which a statement on its connection would begin
+        a new transaction that commits with the rest. Rolled back here as
+        well, the transaction refuses every later storage call (ctx.session
+        too), its commit raises the error without running the post-commit
+        callbacks, and transaction_conflict() reports it: an activity attempt
+        whose body went on without passing the error up runs again in a new
+        transaction, instead of recording a result for a transaction that is
+        gone."""
+        if self.engine.dialect.name == "sqlite" or not is_write_conflict(error):
+            return
+        ctx = _transaction_context.get()
+        if ctx is None or ctx.depth == 0 or ctx.session is None or ctx.conflict is not None:
+            return
+        ctx.conflict = error
+        try:
+            await ctx.session.rollback()
+        except Exception as rollback_error:
+            logger.debug(f"Rollback after a lost deadlock failed: {rollback_error}")
+
+    async def _insert_in_own_transaction(
+        self, insert: Callable[[AsyncSession], Awaitable[None]]
+    ) -> None:
+        """Run insert, which inserts into channel_messages under the insert
+        lock, in a short transaction of its own: the lock is held only while
+        a transaction is open, and a statement outside one would release it
+        before the row is inserted. On MySQL the transaction runs again when
+        it is a deadlock victim, up to MAX_CHANNEL_INSERT_ATTEMPTS times: it
+        holds nothing but its lock row, but a new lock row is a fresh insert,
+        whose duplicate-key check takes gap locks, and two inserters waiting
+        on a row whose inserter rolls back can deadlock."""
+        attempts = MAX_CHANNEL_INSERT_ATTEMPTS if self.engine.dialect.name == "mysql" else 1
+        for attempt in range(1, attempts + 1):
+            session = AsyncSession(self.engine, expire_on_commit=False)
+            try:
+                async with session.begin():
+                    await insert(session)
+                return
+            except Exception as error:
+                if attempt == attempts or not is_write_conflict(error):
+                    raise
+                logger.debug(f"A channel insert lost a deadlock (attempt {attempt}); again")
+            finally:
+                await session.close()
+
     async def publish_to_channel(
         self,
         channel: str,
@@ -4043,6 +4259,9 @@ class SQLAlchemyStorage:
         Publish a message to a channel.
 
         Messages are persisted to channel_messages and available for subscribers.
+        The insert takes the channel's insert lock: in the caller's
+        transaction, until it ends, or in a short transaction of its own
+        outside one.
 
         Args:
             channel: Channel name
@@ -4068,9 +4287,8 @@ class SQLAlchemyStorage:
 
         metadata_json = json.dumps(metadata) if metadata else None
 
-        session = self._get_session_for_operation()
-        async with self._session_scope(session) as session:
-            msg = ChannelMessage(
+        def message() -> ChannelMessage:
+            return ChannelMessage(
                 channel=channel,
                 message_id=message_id,
                 data_type=data_type,
@@ -4078,8 +4296,13 @@ class SQLAlchemyStorage:
                 data_binary=data_binary,
                 message_metadata=metadata_json,
             )
-            session.add(msg)
-            await self._commit_if_not_in_transaction(session)
+
+        if self.in_transaction():
+            await self._insert_into_channel(self._get_session_for_operation(), message())
+        else:
+            await self._insert_in_own_transaction(
+                lambda session: self._insert_into_channel(session, message())
+            )
 
         # Send NOTIFY for message published (unified channel name)
         await self._send_notify(
@@ -5101,19 +5324,49 @@ class SQLAlchemyStorage:
 
             # MySQL doesn't support DELETE ... RETURNING, so use rowcount.
             # rowcount is reliable across PostgreSQL/MySQL/SQLite for plain DELETE.
-            return result.rowcount or 0  # type: ignore[attr-defined]
+            deleted: int = result.rowcount or 0  # type: ignore[attr-defined]
 
-    def _task_notice(self, session: Any, channel: str, data: dict[str, Any]) -> str:
-        """Append an event to {channel}:tasks on the caller's session —
-        joins an enclosing transaction when present. Returns message_id;
-        the NOTIFY must be sent after commit."""
+        if self.engine.dialect.name == "mysql":
+            await self._cleanup_channel_publish_locks()
+        return deleted
+
+    async def _cleanup_channel_publish_locks(self) -> None:
+        """Remove up to CHANNEL_LOCK_CLEANUP_BATCH insert lock rows of
+        channels without a message (MySQL): there is a row for every channel
+        ever published to, and a direct channel belongs to one instance.
+        Removing a row never lets two inserters of its channel overlap: the
+        delete waits for the transaction that holds the row, and the next
+        inserter creates the row again once the delete commits. The
+        candidates are read without locks and each row is deleted by a
+        statement of its own, so the cleanup holds one lock row at a time and
+        cannot deadlock with a publisher."""
+        async with self.engine.connect() as conn:
+            autocommit = await conn.execution_options(isolation_level="AUTOCOMMIT")
+            result = await autocommit.execute(
+                text(
+                    "SELECT l.channel FROM channel_publish_locks l "
+                    "WHERE NOT EXISTS "
+                    "(SELECT 1 FROM channel_messages m WHERE m.channel = l.channel) "
+                    f"LIMIT {CHANNEL_LOCK_CLEANUP_BATCH}"
+                )
+            )
+            for channel in result.scalars().all():
+                await autocommit.execute(
+                    text("DELETE FROM channel_publish_locks WHERE channel = :c"), {"c": channel}
+                )
+
+    async def _task_notice(self, session: AsyncSession, channel: str, data: dict[str, Any]) -> str:
+        """Append an event to {channel}:tasks on the caller's session, under
+        the channel's insert lock — joins an enclosing transaction when
+        present, else the task operation's own. Returns message_id; the
+        NOTIFY must be sent after commit."""
         msg = ChannelMessage(
             channel=f"{channel}:tasks",
             message_id=str(uuid.uuid4()),
             data_type="json",
             data=json.dumps(data),
         )
-        session.add(msg)
+        await self._insert_into_channel(session, msg)
         return msg.message_id
 
     async def _notify_task(self, channel: str, message_id: str) -> None:
@@ -5134,7 +5387,7 @@ class SQLAlchemyStorage:
                 ),
                 {"i": task_id, "c": channel, "d": data},
             )
-            notice_id = self._task_notice(
+            notice_id = await self._task_notice(
                 session,
                 channel,
                 {"type": "task_posted", "task_id": task_id, "channel": channel},
@@ -5229,7 +5482,7 @@ class SQLAlchemyStorage:
                 ).first()
                 if row is None:
                     continue
-                notice_id = self._task_notice(
+                notice_id = await self._task_notice(
                     session,
                     channel,
                     {
@@ -5295,7 +5548,7 @@ class SQLAlchemyStorage:
                     {"i": task_id},
                 )
             ).scalar_one()
-            notice_id = self._task_notice(
+            notice_id = await self._task_notice(
                 session,
                 channel,
                 {"type": "task_state", "task_id": task_id, "state": state},
