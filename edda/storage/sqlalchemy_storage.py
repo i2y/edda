@@ -2823,21 +2823,23 @@ class SQLAlchemyStorage:
         event_id: str,
         event_type: str,
         event_source: str,
-        event_data: dict[str, Any] | bytes,
-        content_type: str = "application/json",
+        event_data: Any,
+        content_type: str | None = None,
     ) -> None:
         """Add an event to the transactional outbox."""
         session = self._get_session_for_operation()
         async with self._session_scope(session) as session:
-            # Determine data type and storage columns
-            if isinstance(event_data, bytes):
+            # Bytes-like values are binary rows; every other value is a JSON row.
+            if isinstance(event_data, (bytes, bytearray, memoryview)):
                 data_type = "binary"
                 event_data_json = None
-                event_data_bin = event_data
+                event_data_bin = bytes(event_data)
+                effective_content_type = content_type or "application/octet-stream"
             else:
                 data_type = "json"
                 event_data_json = json.dumps(event_data)
                 event_data_bin = None
+                effective_content_type = content_type or "application/json"
 
             event = OutboxEvent(
                 event_id=event_id,
@@ -2846,7 +2848,7 @@ class SQLAlchemyStorage:
                 data_type=data_type,
                 event_data=event_data_json,
                 event_data_binary=event_data_bin,
-                content_type=content_type,
+                content_type=effective_content_type,
             )
             session.add(event)
             await self._commit_if_not_in_transaction(session)
@@ -2914,11 +2916,15 @@ class SQLAlchemyStorage:
                     "event_id": row.event_id,
                     "event_type": row.event_type,
                     "event_source": row.event_source,
+                    # A row is binary only when data_type says so (romancy
+                    # wrote an empty data_type before). A row without its
+                    # data does not stop the rest of the batch.
                     "event_data": (
-                        row.event_data_binary
+                        bytes(row.event_data_binary or b"")
                         if row.data_type == "binary"
-                        else json.loads(row.event_data)  # type: ignore[arg-type]
+                        else (json.loads(row.event_data) if row.event_data is not None else None)
                     ),
+                    "data_type": row.data_type,
                     "content_type": row.content_type,
                     "created_at": row.created_at.isoformat(),
                     "status": "processing",  # Always 'processing' after update
@@ -3300,7 +3306,9 @@ class SQLAlchemyStorage:
         # Step 2: Acquire lock (Lock-First pattern) if worker_id provided
         lock_acquired = False
         if worker_id is not None:
-            lock_acquired = await self.try_acquire_lock(instance_id, worker_id)
+            from edda.locking import acquire_lock_or_release
+
+            lock_acquired = await acquire_lock_or_release(self, instance_id, worker_id)
             if not lock_acquired:
                 # Another worker is processing this workflow
                 return None
@@ -5103,7 +5111,9 @@ class SQLAlchemyStorage:
         """
         try:
             # Try to acquire lock
-            if not await self.try_acquire_lock(instance_id, worker_id):
+            from edda.locking import acquire_lock_or_release
+
+            if not await acquire_lock_or_release(self, instance_id, worker_id):
                 logger.debug(f"Failed to acquire lock for {instance_id}")
                 return None
 

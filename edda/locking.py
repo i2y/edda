@@ -57,6 +57,35 @@ def generate_worker_id(service_name: str) -> str:
     return f"{service_name}-{pid}-{unique_id}"
 
 
+async def acquire_lock_or_release(
+    storage: StorageProtocol,
+    instance_id: str,
+    lock_id: str,
+    timeout_seconds: int = 300,
+) -> bool:
+    """Try to acquire an instance lock, releasing it when the acquisition fails.
+
+    A database statement interrupted by cancellation can have committed even
+    though the caller sees CancelledError. In that case the caller never
+    learns that it holds the lock, so the failed acquisition is followed by a
+    release that matches only ``lock_id``. The release is shielded: cancelling
+    the acquisition must not cancel the release statement as well.
+    """
+    try:
+        return await storage.try_acquire_lock(instance_id, lock_id, timeout_seconds)
+    except BaseException:
+        try:
+            await asyncio.shield(storage.release_lock(instance_id, lock_id))
+        except Exception as release_error:
+            logger.warning(
+                "Could not release lock for instance %s after a failed acquisition: %s",
+                instance_id,
+                release_error,
+                exc_info=True,
+            )
+        raise
+
+
 async def acquire_lock_with_retry(
     storage: StorageProtocol,
     instance_id: str,
@@ -83,7 +112,7 @@ async def acquire_lock_with_retry(
         True if lock was acquired, False otherwise
     """
     for attempt in range(max_retries):
-        if await storage.try_acquire_lock(instance_id, worker_id, timeout_seconds):
+        if await acquire_lock_or_release(storage, instance_id, worker_id, timeout_seconds):
             return True
 
         if attempt < max_retries - 1:
@@ -153,7 +182,7 @@ async def workflow_lock(
         LockNotAcquiredError: If another holder has the lock (a RuntimeError)
     """
     # Try to acquire lock
-    acquired = await storage.try_acquire_lock(instance_id, worker_id, timeout_seconds)
+    acquired = await acquire_lock_or_release(storage, instance_id, worker_id, timeout_seconds)
     if not acquired:
         raise LockNotAcquiredError(f"Failed to acquire lock for instance {instance_id}")
 

@@ -854,7 +854,7 @@ async def _resume_wait_on_name_alone(
     wait does not cover that channel (or a plain receive of the channel). The
     next wait_event of the run reads the message there; a wait_event that
     waits on both channels got it from the delivery."""
-    from edda.locking import new_lock_identity
+    from edda.locking import acquire_lock_or_release, new_lock_identity
 
     mailbox = f"{channel}:{instance_id}"
 
@@ -871,7 +871,7 @@ async def _resume_wait_on_name_alone(
     if activity_id is None:
         return
     lock_id = new_lock_identity(worker_id)
-    if not await storage.try_acquire_lock(instance_id, lock_id):
+    if not await acquire_lock_or_release(storage, instance_id, lock_id):
         return  # a delivery or a run holds the instance; its next wait_event reads the message
     try:
         instance = await storage.get_instance(instance_id)
@@ -1336,19 +1336,20 @@ wait_until = sleep_until
 async def send_event(
     event_type: str,
     source: str,
-    data: dict[str, Any] | Any,
+    data: Any,
     broker_url: str = "http://broker-ingress.knative-eventing.svc.cluster.local",
     datacontenttype: str | None = None,
 ) -> None:
     """
-    Send a CloudEvent to Knative Broker.
+    Send a CloudEvent to Knative Broker in structured mode.
 
     Args:
         event_type: CloudEvent type (e.g., "order.created")
         source: CloudEvent source (e.g., "order-service")
-        data: Event payload (JSON dict or Pydantic model)
+        data: Event payload: any JSON value, a Pydantic model, or bytes-like data
         broker_url: Knative Broker URL
-        datacontenttype: Content type (defaults to "application/json")
+        datacontenttype: Content type (defaults to "application/json" for JSON
+            data and "application/octet-stream" for bytes-like data)
 
     Raises:
         httpx2.HTTPError: If the HTTP request fails
@@ -1360,44 +1361,31 @@ async def send_event(
         >>> # With Pydantic model (automatically converted to JSON)
         >>> order = OrderCreated(order_id="123", amount=99.99)
         >>> await send_event("order.created", "order-service", order)
+        >>>
+        >>> # With bytes (sent as data_base64)
+        >>> await send_event("order.created", "order-service", b"payload")
     """
+    import json
+
     import httpx2
-    from cloudevents.conversion import to_structured
-    from cloudevents.http import CloudEvent
 
-    from edda.pydantic_utils import is_pydantic_instance, to_json_dict
+    from edda.media_types import structured_cloudevent_data
 
-    # Convert Pydantic model to JSON dict
-    data_dict: dict[str, Any]
-    if is_pydantic_instance(data):
-        data_dict = to_json_dict(data)
-    elif isinstance(data, dict):
-        data_dict = data
-    else:
-        data_dict = {"_data": data}
-
-    # Create CloudEvent attributes
-    attributes: dict[str, Any] = {
+    event = {
+        "specversion": "1.0",
         "type": event_type,
         "source": source,
         "id": str(uuid.uuid4()),
+        "time": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+        **structured_cloudevent_data(data, datacontenttype),
     }
-
-    # Set datacontenttype if specified
-    if datacontenttype:
-        attributes["datacontenttype"] = datacontenttype
-
-    event = CloudEvent(attributes, data_dict)
-
-    # Convert to structured format (HTTP)
-    headers, body = to_structured(event)
 
     # Send to Knative Broker via HTTP POST
     async with httpx2.AsyncClient() as client:
         response = await client.post(
             broker_url,
-            headers=headers,
-            content=body,
+            headers={"Content-Type": "application/cloudevents+json"},
+            content=json.dumps(event).encode("utf-8"),
             timeout=10.0,
         )
         response.raise_for_status()

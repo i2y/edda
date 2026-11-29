@@ -207,7 +207,7 @@ payment = PaymentCompleted()
 payment.ParseFromString(event.data)  # bytes from BLOB
 ```
 
-**Benefits**: Zero overhead (100 bytes → 100 bytes), maximum performance, CloudEvents Binary Content Mode compatible.
+**Benefits**: Zero storage overhead (100 bytes → 100 bytes), maximum performance. `send_event` and the outbox relayer carry bytes in structured-mode CloudEvents as standard-base64 `data_base64` (default `application/octet-stream`); JSON values default to `application/json`.
 
 **Both modes are production-ready** - choose based on your operational priorities: observability/debugging (JSON) or performance/storage efficiency (Binary).
 

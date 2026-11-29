@@ -644,8 +644,8 @@ class StorageProtocol(Protocol):
         event_id: str,
         event_type: str,
         event_source: str,
-        event_data: dict[str, Any] | bytes,
-        content_type: str = "application/json",
+        event_data: Any,
+        content_type: str | None = None,
     ) -> None:
         """
         Add an event to the transactional outbox.
@@ -656,8 +656,9 @@ class StorageProtocol(Protocol):
             event_id: Unique event identifier
             event_type: CloudEvent type
             event_source: CloudEvent source
-            event_data: Event payload (JSON dict or binary bytes)
-            content_type: Content type (defaults to application/json)
+            event_data: Event payload (any JSON value or bytes-like data)
+            content_type: Content type (defaults to application/json for JSON
+                data and application/octet-stream for bytes-like data)
         """
         ...
 
@@ -677,7 +678,8 @@ class StorageProtocol(Protocol):
         Returns:
             List of events (now with status='processing'), ordered by created_at.
             Each event contains: event_id, event_type, event_source, event_data,
-            created_at, status ('processing'), retry_count, last_error
+            data_type, content_type, created_at, status ('processing'),
+            retry_count, last_error
 
         Note:
             - Fetches both 'pending' and 'failed' events (failed events will be retried)

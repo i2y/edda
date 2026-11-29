@@ -8,10 +8,9 @@ as other business logic, ensuring atomicity.
 
 import logging
 import uuid
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
-from pydantic import BaseModel
-
+from edda.media_types import is_binary_data
 from edda.pydantic_utils import is_pydantic_instance, to_json_dict
 
 if TYPE_CHECKING:
@@ -24,8 +23,8 @@ async def send_event_transactional(
     ctx: "WorkflowContext",
     event_type: str,
     event_source: str,
-    event_data: dict[str, Any] | BaseModel,
-    content_type: str = "application/json",
+    event_data: Any,
+    content_type: str | None = None,
 ) -> str:
     """
     Send an event using the transactional outbox pattern.
@@ -73,8 +72,10 @@ async def send_event_transactional(
         ctx: Workflow context
         event_type: CloudEvent type (e.g., "order.created")
         event_source: CloudEvent source (e.g., "order-service")
-        event_data: Event payload (JSON dict or Pydantic model)
-        content_type: Content type (defaults to "application/json")
+        event_data: Event payload: any JSON value, a Pydantic model, or
+            bytes-like data
+        content_type: Content type (defaults to "application/json" for JSON
+            data and "application/octet-stream" for bytes-like data)
 
     Returns:
         Event ID (UUID)
@@ -90,12 +91,13 @@ async def send_event_transactional(
             "Consider using @activity (with default transactional=True) or wrapping in ctx.transaction()."
         )
 
-    # Convert Pydantic model to JSON dict
-    event_data_dict: dict[str, Any]
-    if is_pydantic_instance(event_data):
-        event_data_dict = to_json_dict(event_data)
-    else:
-        event_data_dict = cast(dict[str, Any], event_data)
+    # Convert a Pydantic model to its JSON dict. Bytes-like values and every
+    # other JSON value go to storage as they are.
+    stored_data = to_json_dict(event_data) if is_pydantic_instance(event_data) else event_data
+    if content_type is None:
+        content_type = (
+            "application/octet-stream" if is_binary_data(stored_data) else "application/json"
+        )
 
     # Generate event ID
     event_id = str(uuid.uuid4())
@@ -105,7 +107,7 @@ async def send_event_transactional(
         event_id=event_id,
         event_type=event_type,
         event_source=event_source,
-        event_data=event_data_dict,
+        event_data=stored_data,
         content_type=content_type,
     )
 

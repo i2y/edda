@@ -79,6 +79,10 @@ await app.initialize()
 
 That's it! Events are now published reliably.
 
+`event_data` may be any JSON value (including a list or string), a Pydantic model, or bytes-like data (`bytes`, `bytearray`, `memoryview`). Bytes-like data is stored as a binary outbox row and defaults to `application/octet-stream`; every other value is stored as JSON text and defaults to `application/json`. Pass `content_type` to use another media type.
+
+The relayer posts a structured-mode CloudEvent (`Content-Type: application/cloudevents+json`). Its `time` is the outbox row's `created_at` in UTC, and its `datacontenttype` is the row's content type. Binary rows are sent as `data_base64`. JSON rows with a JSON media type are sent as their JSON value; with a non-JSON media type a JSON string is sent as that string and any other JSON value as its JSON text, so a `text/*` ingress reads it back as a string.
+
 ---
 
 ## Custom Database Operations (Advanced)
@@ -529,7 +533,9 @@ CREATE TABLE outbox_events (
     event_id VARCHAR(255) PRIMARY KEY,
     event_type VARCHAR(255) NOT NULL,
     event_source VARCHAR(255) NOT NULL,
-    event_data TEXT NOT NULL,              -- JSON (unlimited size)
+    data_type VARCHAR(10) NOT NULL DEFAULT 'json',  -- 'json' or 'binary'
+    event_data TEXT,                       -- JSON text when data_type='json'
+    event_data_binary BLOB,                -- bytes when data_type='binary'
     content_type VARCHAR(100) NOT NULL DEFAULT 'application/json',
     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     published_at TIMESTAMP,
@@ -723,7 +729,7 @@ if ctx.in_transaction():
 
 ### 3. Use CloudEvents Standard
 
-Edda publishes events as CloudEvents (HTTP), ensuring compatibility with:
+Edda publishes events as structured-mode CloudEvents over HTTP (with `data` or `data_base64` as described above), ensuring compatibility with:
 
 - ✅ Knative Eventing
 - ✅ CloudEvents SDK

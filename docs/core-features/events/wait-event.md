@@ -349,13 +349,15 @@ async def process_payment(ctx: WorkflowContext, payment_data: dict):
     await send_event(
         event_type="payment.completed",
         event_source="payment-processor",
-        event_data={
+        data={
             "payment_id": payment_data["id"],
             "amount": payment_data["amount"],
             "status": "success"
         }
     )
 ```
+
+`send_event` accepts any JSON value, a Pydantic model, or bytes-like data. It sends a structured-mode CloudEvent whose `time` is the send time. JSON data defaults to `application/json` and is sent as its JSON value; bytes-like data defaults to `application/octet-stream` and is sent as standard-base64 `data_base64`. With a non-JSON `datacontenttype`, a string is sent as that string and any other JSON value as its JSON text.
 
 ## Best Practices
 

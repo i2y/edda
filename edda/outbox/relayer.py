@@ -7,19 +7,40 @@ outbox events and publishes them to a Message Broker as CloudEvents.
 
 import asyncio
 import contextlib
+import json
 import logging
 import random
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 import httpx2
-from cloudevents.conversion import to_structured
-from cloudevents.http import CloudEvent
+
+from edda.media_types import structured_cloudevent_data
 
 if TYPE_CHECKING:
     from edda.storage.protocol import StorageProtocol
 
 logger = logging.getLogger(__name__)
+
+
+def _created_at_utc(value: Any) -> datetime:
+    """A database created_at as an aware UTC datetime.
+
+    A string is parsed first; a naive datetime is UTC, as every database
+    session writes UTC wall clocks.
+    """
+    if isinstance(value, str):
+        value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if not isinstance(value, datetime):
+        raise TypeError(f"outbox created_at is not a datetime: {value!r}")
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
+def _rfc3339_utc(value: Any) -> str:
+    """A database timestamp as RFC 3339 in UTC."""
+    return _created_at_utc(value).isoformat().replace("+00:00", "Z")
 
 
 class OutboxRelayer:
@@ -216,14 +237,7 @@ class OutboxRelayer:
 
         # Check if max age exceeded (optional feature)
         if self.max_age_hours is not None:
-            created_at = event["created_at"]
-            # Convert to datetime if it's a string (from database)
-            if isinstance(created_at, str):
-                created_at = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
-            elif not hasattr(created_at, "tzinfo") or created_at.tzinfo is None:
-                # Assume UTC if no timezone info
-                created_at = created_at.replace(tzinfo=UTC)
-
+            created_at = _created_at_utc(event["created_at"])
             event_age = datetime.now(UTC) - created_at
             max_age = timedelta(hours=self.max_age_hours)
 
@@ -251,18 +265,18 @@ class OutboxRelayer:
             return
 
         try:
-            # Build CloudEvent
-            ce = CloudEvent(
-                {
-                    "type": event["event_type"],
-                    "source": event["event_source"],
-                    "id": event_id,
-                },
-                event["event_data"],
-            )
-
-            # Convert to structured format
-            headers, body = to_structured(ce)
+            # Build the structured CloudEvent directly. A row is binary only
+            # when data_type says so; rows written before data_type existed
+            # (including romancy's empty value) are JSON.
+            cloud_event = {
+                "specversion": "1.0",
+                "id": event_id,
+                "type": event["event_type"],
+                "source": event["event_source"],
+                "time": _rfc3339_utc(event["created_at"]),
+                **structured_cloudevent_data(event["event_data"], event.get("content_type")),
+            }
+            body = json.dumps(cloud_event).encode("utf-8")
 
             # Publish to Message Broker
             if self._http_client is None:
@@ -270,7 +284,7 @@ class OutboxRelayer:
 
             response = await self._http_client.post(
                 self.broker_url,
-                headers=headers,
+                headers={"Content-Type": "application/cloudevents+json"},
                 content=body,
             )
 

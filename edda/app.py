@@ -31,10 +31,12 @@ from edda import workflow
 from edda.exceptions import AppNotRunningError, ChannelPermissionError
 from edda.hooks import WorkflowHooks
 from edda.locking import (
+    acquire_lock_or_release,
     auto_resume_stale_workflows_periodically,
     generate_worker_id,
     new_lock_identity,
 )
+from edda.media_types import is_json_media_type, media_type
 from edda.outbox.relayer import OutboxRelayer
 from edda.replay import ReplayEngine
 from edda.retry import RetryPolicy
@@ -134,19 +136,6 @@ def _sent_cloudevent_attributes(headers: dict[str, str], body: bytes) -> dict[st
     return event if isinstance(event, dict) else None
 
 
-def _media_type(content_type: Any) -> str | None:
-    """A media type: a content type without its parameters, lowercased; None
-    for none."""
-    media_type = str(content_type or "").split(";", 1)[0].strip().lower()
-    return media_type or None
-
-
-def _is_json_media_type(media_type: str) -> bool:
-    """Whether data of media_type is JSON: */json or */*+json (the JSON
-    format of CloudEvents, §3.1)."""
-    return media_type.endswith("/json") or media_type.endswith("+json")
-
-
 def _refuse_constant(name: str) -> Any:
     raise ValueError(f"{name} is not JSON")
 
@@ -176,7 +165,7 @@ def _event_data_from_bytes(data: bytes, media_type: str | None, json_if_it_parse
             except ValueError:
                 return data
         return data
-    if _is_json_media_type(media_type):
+    if is_json_media_type(media_type):
         try:
             return _json_value(data)
         except ValueError:
@@ -208,9 +197,9 @@ def _incoming_event_data(headers: dict[str, str], body: bytes, sent: dict[str, A
     lowered = {name.lower(): value for name, value in headers.items()}
     if _is_binary_mode(lowered):
         return _event_data_from_bytes(
-            body, _media_type(lowered.get("content-type")), json_if_it_parses=True
+            body, media_type(lowered.get("content-type")), json_if_it_parses=True
         )
-    media_type = _media_type(sent.get("datacontenttype"))
+    media = media_type(sent.get("datacontenttype"))
     if "data_base64" in sent:
         encoded = sent["data_base64"]
         if not isinstance(encoded, str):
@@ -219,14 +208,12 @@ def _incoming_event_data(headers: dict[str, str], body: bytes, sent: dict[str, A
             decoded = base64.b64decode(encoded, validate=True)
         except binascii.Error:
             raise ValueError("data_base64 is not base64") from None
-        return _event_data_from_bytes(decoded, media_type, json_if_it_parses=False)
+        return _event_data_from_bytes(decoded, media, json_if_it_parses=False)
     data = sent.get("data")
-    if "data" in sent and media_type is not None and not _is_json_media_type(media_type):
+    if "data" in sent and media is not None and not is_json_media_type(media):
         if not isinstance(data, str):
-            raise ValueError(
-                f"The data of an event of datacontenttype {media_type} must be a string"
-            )
-        return _event_data_from_bytes(data.encode("utf-8"), media_type, json_if_it_parses=False)
+            raise ValueError(f"The data of an event of datacontenttype {media} must be a string")
+        return _event_data_from_bytes(data.encode("utf-8"), media, json_if_it_parses=False)
     return data
 
 
@@ -712,6 +699,14 @@ class EddaApp:
 
         # Wait for tasks to complete
         await asyncio.gather(*self._background_tasks, return_exceptions=True)
+
+        # Hand back the leader lock whether or not the election loop currently
+        # believes this worker leads: release_system_lock matches the worker id,
+        # so this is a no-op when another worker has already taken over.
+        try:
+            await self.storage.release_system_lock("edda_leader", self.worker_id)
+        except Exception as e:
+            logger.warning("Error releasing leader lock during shutdown: %s", e, exc_info=True)
 
         # Close storage
         await self.storage.close()
@@ -1297,8 +1292,8 @@ class EddaApp:
             # This ensures only ONE pod processes this timer, even if multiple pods
             # check timers simultaneously
             lock_id = new_lock_identity(self.worker_id)
-            lock_acquired = await self.storage.try_acquire_lock(
-                instance_id, lock_id, timeout_seconds=300
+            lock_acquired = await acquire_lock_or_release(
+                self.storage, instance_id, lock_id, timeout_seconds=300
             )
 
             if not lock_acquired:
@@ -1450,7 +1445,7 @@ class EddaApp:
             # Lock-First pattern: Try to acquire the lock before processing
             # If we can't get the lock, another worker is processing this workflow
             lock_id = new_lock_identity(self.worker_id)
-            lock_acquired = await self.storage.try_acquire_lock(instance_id, lock_id)
+            lock_acquired = await acquire_lock_or_release(self.storage, instance_id, lock_id)
             if not lock_acquired:
                 logger.debug(
                     "Could not acquire lock for workflow %s, skipping (another worker is processing)",
@@ -1708,38 +1703,85 @@ class EddaApp:
         lock_id = new_lock_identity(self.worker_id)
         from edda.workflow import get_all_workflows
 
-        resumable = await self.storage.claim_resumable_workflows(
-            worker_id=lock_id,
-            limit=effective_batch,
-            workflow_names=list(get_all_workflows()),
-        )
-        processed_count = 0
-
-        for workflow_info in resumable:
-            # Batch limit for load balancing across workers
-            if processed_count >= effective_batch:
-                break
-
-            instance_id = workflow_info["instance_id"]
-            workflow_name = workflow_info["workflow_name"]
-
+        async def release_claim(instance_id: str) -> None:
             try:
-                # Row was already claimed atomically by claim_resumable_workflows
-                try:
-                    # Resume the workflow
-                    if self.replay_engine is None:
-                        logger.error("ReplayEngine not initialized, skipping %s", instance_id)
-                        continue
-                    await self.replay_engine.resume_by_name(
-                        instance_id, workflow_name, already_locked=True, lock_id=lock_id
-                    )
-                    processed_count += 1
-                finally:
-                    # Always release lock
-                    await self.storage.release_lock(instance_id, lock_id)
+                await asyncio.shield(self.storage.release_lock(instance_id, lock_id))
+            except Exception as release_error:
+                logger.warning(
+                    "Could not release the lock of claimed workflow %s: %s",
+                    instance_id,
+                    release_error,
+                    exc_info=True,
+                )
 
-            except Exception as e:
-                logger.error("Error resuming %s: %s", instance_id, e, exc_info=True)
+        # Run the claim apart from cancellation. A cancel of the resume loop
+        # must not cut the claim itself short: once it commits, this process is
+        # the only one that knows which instances it claimed.
+        claim_task = asyncio.create_task(
+            self.storage.claim_resumable_workflows(
+                worker_id=lock_id,
+                limit=effective_batch,
+                workflow_names=list(get_all_workflows()),
+            )
+        )
+        try:
+            resumable = await asyncio.shield(claim_task)
+        except asyncio.CancelledError:
+            done, _ = await asyncio.wait({claim_task}, timeout=10.0)
+            if claim_task in done:
+                try:
+                    claimed = claim_task.result()
+                except Exception as claim_error:
+                    logger.warning(
+                        "Resumable-workflow claim failed during cancellation: %s",
+                        claim_error,
+                        exc_info=True,
+                    )
+                else:
+                    for workflow_info in claimed:
+                        await release_claim(workflow_info["instance_id"])
+            else:
+                logger.warning("Resumable-workflow claim did not finish within 10s of cancellation")
+            raise
+
+        processed_count = 0
+        started: set[str] = set()
+
+        try:
+            for workflow_info in resumable:
+                # Batch limit for load balancing across workers
+                if processed_count >= effective_batch:
+                    break
+
+                instance_id = workflow_info["instance_id"]
+                workflow_name = workflow_info["workflow_name"]
+
+                try:
+                    # Row was already claimed atomically by claim_resumable_workflows
+                    try:
+                        # Mark the run as started before handing it the claim's lock.
+                        started.add(instance_id)
+                        # Resume the workflow
+                        if self.replay_engine is None:
+                            logger.error("ReplayEngine not initialized, skipping %s", instance_id)
+                            continue
+                        await self.replay_engine.resume_by_name(
+                            instance_id, workflow_name, already_locked=True, lock_id=lock_id
+                        )
+                        processed_count += 1
+                    finally:
+                        # Always release lock
+                        await release_claim(instance_id)
+
+                except Exception as e:
+                    logger.error("Error resuming %s: %s", instance_id, e, exc_info=True)
+        except asyncio.CancelledError:
+            # A claimed run that never started owns no lease of its own; hand
+            # its claim back before the shutdown continues.
+            for workflow_info in resumable:
+                if workflow_info["instance_id"] not in started:
+                    await release_claim(workflow_info["instance_id"])
+            raise
 
         # Update batch size for next cycle (auto modes only)
         if self._batch_size_strategy is not None:

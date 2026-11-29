@@ -1023,7 +1023,9 @@ payment = json_format.ParseDict(event.data, PaymentCompleted())
 - ✅ Human-readable in database and logs
 - ✅ Easy debugging and troubleshooting
 - ✅ Full Viewer UI compatibility
-- ✅ CloudEvents Structured Content Mode compatible
+- ✅ Sent in CloudEvents structured mode as the JSON value
+
+`send_event` accepts any JSON value (not only objects), a Pydantic model, or bytes-like data. JSON data defaults to `application/json`; with a non-JSON `datacontenttype`, a string is sent as that string and any other JSON value as its JSON text.
 
 ### Binary Data Support
 
@@ -1043,10 +1045,12 @@ payment.ParseFromString(event.data)  # bytes from BLOB
 ```
 
 **Benefits**:
-- ✅ Zero storage overhead (100 bytes → 100 bytes, not 133 bytes with base64)
-- ✅ Maximum performance (no encoding/decoding)
+- ✅ Zero storage overhead in database BLOB columns (100 bytes → 100 bytes, not 133 bytes with base64)
+- ✅ Maximum performance (no encoding/decoding in storage)
 - ✅ Native BLOB storage (SQLite, PostgreSQL, MySQL)
-- ✅ CloudEvents Binary Content Mode compatible
+- ✅ Sent in CloudEvents structured mode as standard-base64 `data_base64`, defaulting to `application/octet-stream`
+
+The transactional outbox stores `bytes`, `bytearray` and `memoryview` as binary rows and every other value as a JSON row. Its relayer sends the same structured form as `send_event`: `time` is the outbox row's `created_at` in UTC, and `datacontenttype` is the row's content type.
 
 ### Choosing Between JSON and Binary Mode
 

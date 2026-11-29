@@ -22,6 +22,7 @@ from edda.exceptions import RunAbortedError
 from edda.locking import (
     LockLostError,
     LockNotAcquiredError,
+    acquire_lock_or_release,
     new_lock_identity,
     run_with_lock_heartbeat,
     workflow_lock,
@@ -941,9 +942,10 @@ class ReplayEngine:
         # If the workflow is actively executing, we may not be able to get the lock
         try:
             lock_id = new_lock_identity(self.worker_id)
-            lock_acquired = await self.storage.try_acquire_lock(
+            lock_acquired = await acquire_lock_or_release(
+                self.storage,
                 instance_id=instance_id,
-                worker_id=lock_id,
+                lock_id=lock_id,
                 timeout_seconds=5,
             )
 
@@ -1019,9 +1021,10 @@ class ReplayEngine:
         try:
             # Acquire lock
             lock_id = new_lock_identity(self.worker_id)
-            locked = await self.storage.try_acquire_lock(
+            locked = await acquire_lock_or_release(
+                self.storage,
                 instance_id=instance_id,
-                worker_id=lock_id,
+                lock_id=lock_id,
                 timeout_seconds=300,
             )
 
