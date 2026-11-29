@@ -5313,16 +5313,15 @@ class SQLAlchemyStorage:
 
         session = self._get_session_for_operation()
         async with self._session_scope(session) as session:
-            # First delete claims for old messages
+            # First delete the claims of the messages about to be deleted. A
+            # claim on a message the cleanup keeps stays: it may be a live
+            # competing consumer's, and without it another consumer could take
+            # the message too.
+            old_messages = select(ChannelMessage.message_id).where(
+                ChannelMessage.published_at < cutoff_time
+            )
             await session.execute(
-                delete(ChannelMessageClaim).where(
-                    ChannelMessageClaim.message_id.in_(
-                        select(ChannelMessage.message_id).where(
-                            self._make_datetime_comparable(ChannelMessage.published_at)
-                            < self._get_current_time_expr()
-                        )
-                    )
-                )
+                delete(ChannelMessageClaim).where(ChannelMessageClaim.message_id.in_(old_messages))
             )
 
             # Delete old messages

@@ -3,10 +3,10 @@
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from sqlalchemy import update
+from sqlalchemy import select, update
 
 from edda.app import EddaApp
-from edda.storage.sqlalchemy_storage import ChannelMessage
+from edda.storage.sqlalchemy_storage import ChannelMessage, ChannelMessageClaim
 
 
 class TestMessageCleanup:
@@ -55,6 +55,46 @@ class TestMessageCleanup:
 
         # Should have deleted 0 messages
         assert deleted_count == 0
+
+    @pytest.mark.asyncio
+    async def test_cleanup_keeps_the_claims_of_the_messages_it_keeps(self, db_storage):
+        """Only the claims of the deleted messages go with them. A fresh claim
+        on a message within the retention period may be a live competing
+        consumer's: deleted, it would let another consumer take the message
+        too."""
+        await db_storage.upsert_workflow_definition(
+            workflow_name="cleanup_wf",
+            source_hash="cleanup-hash",
+            source_code="async def cleanup_wf(ctx): pass",
+        )
+        await db_storage.create_instance(
+            instance_id="cleanup-consumer",
+            workflow_name="cleanup_wf",
+            source_hash="cleanup-hash",
+            owner_service="test-service",
+            input_data={},
+        )
+        ages = {"old": timedelta(days=8), "recent": timedelta(hours=1)}
+        message_ids = {}
+        for name, age in ages.items():
+            message_id = await db_storage.publish_to_channel(
+                channel="jobs", data={"name": name}, metadata=None
+            )
+            async with db_storage.engine.begin() as conn:
+                await conn.execute(
+                    update(ChannelMessage)
+                    .where(ChannelMessage.message_id == message_id)
+                    .values(published_at=datetime.now(UTC) - age)
+                )
+            assert await db_storage.claim_channel_message(message_id, "cleanup-consumer")
+            message_ids[name] = message_id
+
+        deleted_count = await db_storage.cleanup_old_channel_messages(older_than_days=7)
+
+        assert deleted_count == 1
+        async with db_storage.engine.connect() as conn:
+            claims = (await conn.execute(select(ChannelMessageClaim.message_id))).scalars().all()
+        assert claims == [message_ids["recent"]]
 
     @pytest.mark.asyncio
     async def test_message_retention_days_parameter(self):
