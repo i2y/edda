@@ -77,6 +77,13 @@ _MYSQL_CHANNEL_LOCK = (
 # when it is a deadlock victim (see _insert_in_own_transaction).
 MAX_CHANNEL_INSERT_ATTEMPTS = 5
 
+# How many of a competing channel's oldest messages a delivery considers (see
+# _deliver_oldest_message), as romancy and shikibu do. A claim fails only when
+# another consumer claimed or consumed the message after the delivery read it;
+# when every claim fails, nothing is delivered, and the requeue sweep
+# (requeue_channel_waits_with_pending) resumes the waiting instance.
+DELIVERY_CANDIDATES = 10
+
 # How many monitors one transaction of the DOWN sweep consumes, and how many
 # such transactions one sweep runs (the next sweep continues). Each DOWN takes
 # the insert lock of its channel, and PostgreSQL keeps advisory locks in a
@@ -5192,8 +5199,9 @@ class SQLAlchemyStorage:
 
         # The message: the oldest the wait may take now on the subscriptions
         # it is registered on. A broadcast subscription offers the first
-        # message after its cursor; a competing one, the messages it may
-        # claim, which are claimed here in id order until one claim succeeds.
+        # message after its cursor; a competing one, the oldest
+        # DELIVERY_CANDIDATES messages it may claim, which are claimed here in
+        # id order until one claim succeeds.
         result = await session.execute(
             select(ChannelSubscription).where(
                 and_(
@@ -5207,9 +5215,10 @@ class SQLAlchemyStorage:
             pending = await self._pending_condition(
                 session, instance_id, wait_subscription.channel, wait_subscription
             )
-            query = select(ChannelMessage).where(pending).order_by(ChannelMessage.id.asc())
-            if wait_subscription.mode == "broadcast":
-                query = query.limit(1)
+            limit = 1 if wait_subscription.mode == "broadcast" else DELIVERY_CANDIDATES
+            query = (
+                select(ChannelMessage).where(pending).order_by(ChannelMessage.id.asc()).limit(limit)
+            )
             for message in (await session.execute(query)).scalars().all():
                 candidates.append((message, wait_subscription))
         candidates.sort(key=lambda candidate: candidate[0].id)
