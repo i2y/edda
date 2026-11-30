@@ -1004,6 +1004,159 @@ class EddaApp:
 
         return decorator
 
+    def _raise_if_not_running(self) -> None:
+        """Refuse application-level ingress while the app is not running."""
+        if self._shutting_down or not self._initialized:
+            raise AppNotRunningError("app is not running")
+
+    async def send_to_workflow(
+        self,
+        instance_id: str,
+        channel: str,
+        data: Any,
+        *,
+        metadata: dict[str, Any] | None = None,
+        capability_token: str | None = None,
+    ) -> str:
+        """Store a message on ``channel:{instance_id}`` from outside workflows.
+
+        The target must exist and not be completed, failed or cancelled. The
+        channel's seal is checked exactly as at the CloudEvents ingress. The
+        message joins the caller's storage transaction when there is one; its
+        waiting subscribers are woken after the commit. Returns the message id.
+        """
+        from edda.channels import _check_json_payload, _enforce_channel_capability
+        from edda.exceptions import (
+            InvalidArgumentError,
+            WorkflowAlreadyCancelledError,
+            WorkflowAlreadyCompletedError,
+            WorkflowAlreadyFailedError,
+            WorkflowNotFoundError,
+        )
+
+        self._raise_if_not_running()
+        if not instance_id:
+            raise InvalidArgumentError("empty instance ID")
+        if not channel:
+            raise InvalidArgumentError("empty channel")
+        _check_json_payload(data, metadata)
+
+        instance = await self.storage.get_instance(instance_id)
+        if instance is None:
+            raise WorkflowNotFoundError(instance_id)
+        status = instance.get("status")
+        if status == "completed":
+            raise WorkflowAlreadyCompletedError(instance_id)
+        if status == "failed":
+            raise WorkflowAlreadyFailedError(instance_id)
+        if status == "cancelled":
+            raise WorkflowAlreadyCancelledError(instance_id)
+
+        physical_channel = f"{channel}:{instance_id}"
+        await _enforce_channel_capability(
+            self.storage, "channel_pub", physical_channel, capability_token
+        )
+        message_id = await self.storage.publish_to_channel(physical_channel, data, metadata)
+        stored = _StoredEvent(physical_channel, message_id, data, metadata or {}, instance_id)
+        self._wake_stored_message_after_commit(stored)
+        return message_id
+
+    async def publish_to_channel(
+        self,
+        channel: str,
+        data: Any,
+        *,
+        metadata: dict[str, Any] | None = None,
+        capability_token: str | None = None,
+    ) -> str:
+        """Publish a message on ``channel`` from outside workflows.
+
+        Broadcast subscribers all receive it and competing subscribers compete
+        for it, exactly as with ``publish`` from workflow code. Returns once
+        the message is stored.
+        """
+        from edda.channels import _check_json_payload, _enforce_channel_capability
+        from edda.exceptions import InvalidArgumentError
+
+        self._raise_if_not_running()
+        if not channel:
+            raise InvalidArgumentError("empty channel")
+        _check_json_payload(data, metadata)
+        await _enforce_channel_capability(self.storage, "channel_pub", channel, capability_token)
+        message_id = await self.storage.publish_to_channel(channel, data, metadata)
+        stored = _StoredEvent(channel, message_id, data, metadata or {}, None)
+        self._wake_stored_message_after_commit(stored)
+        return message_id
+
+    def _wake_stored_message_after_commit(self, stored: _StoredEvent) -> None:
+        """Schedule the ingress's subscriber wake after the storing commit."""
+
+        async def wake() -> None:
+            if self._shutting_down or not self._initialized:
+                # The message stays pending; the requeue sweep of a running
+                # worker resumes its waiters.
+                return
+            self._track_event_task(self._wake_event_subscribers_safe(stored))
+
+        if self.storage.in_transaction():
+            self.storage.register_post_commit_callback(wake)
+        else:
+            # The caller returns once the message is stored; the wake itself
+            # is tracked event work, as at the CloudEvents ingress.
+            self._track_event_task(wake())
+
+    async def request(
+        self,
+        instance_id: str,
+        name: str,
+        data: Any,
+        *,
+        request_id: str | None = None,
+        timeout_seconds: float | None = None,
+        response_type: Any = None,
+    ) -> Any:
+        """Send a durable request to a workflow instance and wait for its answer.
+
+        Reusing the id of an answered request returns the recorded answer
+        instead of delivering the request again. Raises RequestRejectedError
+        for a rejection and RequestUnansweredError when the instance ends
+        without answering.
+        """
+        from edda.requests import app_request
+
+        return await app_request(
+            self,
+            instance_id,
+            name,
+            data,
+            request_id=request_id,
+            timeout_seconds=timeout_seconds,
+            response_type=response_type,
+        )
+
+    async def get_value(self, instance_id: str, key: str, default: Any = None) -> Any:
+        """Read a value published by an instance with ``set_value``.
+
+        A missing value returns ``default``; an unknown instance is
+        WorkflowNotFoundError. Values survive recur and the end of the instance.
+        """
+        import json
+
+        from edda.exceptions import InvalidArgumentError, WorkflowNotFoundError
+        from edda.values import validate_value_key, value_path
+
+        self._raise_if_not_running()
+        if not instance_id:
+            raise InvalidArgumentError("empty instance ID")
+        validate_value_key(key)
+        instance = await self.storage.get_instance(instance_id)
+        if instance is None:
+            raise WorkflowNotFoundError(instance_id)
+        obj = await self.storage.fs_get(value_path(instance_id, key))
+        if obj is None:
+            return default
+        return json.loads(bytes(obj["data"]).decode("utf-8"))
+
     async def handle_cloudevent(self, event: Any, wait: bool = False) -> None:
         """
         Handle incoming CloudEvent.

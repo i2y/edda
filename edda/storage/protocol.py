@@ -479,6 +479,14 @@ class StorageProtocol(Protocol):
         """
         ...
 
+    async def get_history_stats(self, instance_id: str) -> tuple[int, int]:
+        """Return ``(row count, payload byte count)`` of the current iteration.
+
+        The byte count is the database length in bytes of ``event_data`` plus
+        ``event_data_binary`` over ``workflow_history`` (not the archive).
+        """
+        ...
+
     async def archive_history(self, instance_id: str) -> int:
         """
         Archive workflow history for the recur pattern.

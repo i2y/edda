@@ -36,6 +36,10 @@ For detailed documentation, visit [https://i2y.github.io/edda/](https://i2y.gith
 - 🦙 **LlamaIndex Integration**: Make LlamaIndex Workflows durable with crash recovery
 - 📊 **pydantic-graph Integration**: Durable graph-based workflows (experimental)
 - 🌍 **ASGI/WSGI Support**: Deploy with your preferred server (uvicorn, gunicorn, uWSGI)
+- 🩹 **Patching**: Deploy workflow-code branches safely while older instances finish on their recorded path
+- 🔎 **History Stats**: Inspect current-iteration history size through a replay-safe recorded step
+- 📤 **External Messages**: Send direct or broadcast channel messages from application code
+- 📨 **Requests & Values**: Durable request/reply and published actor values shared with Romancy and Shikibu
 
 ## Use Cases
 

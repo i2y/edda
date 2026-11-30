@@ -39,13 +39,24 @@ from edda.exceptions import (
     CursorNotFoundError,
     InvalidArgumentError,
     NotOwnerError,
+    RequestRejectedError,
+    RequestUnansweredError,
     RetryExhaustedError,
     RunAbortedError,
     TerminalError,
+    WorkflowAlreadyCancelledError,
+    WorkflowAlreadyCompletedError,
+    WorkflowAlreadyEndedError,
+    WorkflowAlreadyFailedError,
+    WorkflowNotFoundError,
 )
+from edda.history_stats import HistoryStats, get_history_stats
 from edda.hooks import HooksBase, WorkflowHooks
 from edda.outbox import OutboxRelayer, send_event_transactional
+from edda.patching import patched
+from edda.requests import IncomingRequest, receive_request
 from edda.retry import RetryPolicy
+from edda.values import set_value
 from edda.workflow import workflow
 from edda.wsgi import create_wsgi_app
 
@@ -77,6 +88,13 @@ __all__ = [
     "sleep_until",
     "wait_timer",  # Backward compatibility alias for sleep
     "wait_until",  # Backward compatibility alias for sleep_until
+    # Durable kernel primitives
+    "patched",
+    "get_history_stats",
+    "HistoryStats",
+    "receive_request",
+    "IncomingRequest",
+    "set_value",
     # Compensation
     "compensation",
     "register_compensation",
@@ -96,6 +114,13 @@ __all__ = [
     "CursorNotFoundError",
     "InvalidArgumentError",
     "RunAbortedError",
+    "RequestRejectedError",
+    "RequestUnansweredError",
+    "WorkflowNotFoundError",
+    "WorkflowAlreadyEndedError",
+    "WorkflowAlreadyCompletedError",
+    "WorkflowAlreadyFailedError",
+    "WorkflowAlreadyCancelledError",
     # WSGI
     "create_wsgi_app",
 ]

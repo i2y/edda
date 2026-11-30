@@ -108,6 +108,71 @@ class InvalidArgumentError(ValueError):
     """A kernel primitive received an invalid argument."""
 
 
+class WorkflowNotFoundError(Exception):
+    """A workflow instance does not exist."""
+
+    def __init__(self, instance_id: str):
+        self.instance_id = instance_id
+        super().__init__(f"workflow instance {instance_id!r} not found")
+
+
+class WorkflowAlreadyEndedError(Exception):
+    """A message or request targets a workflow instance that already ended."""
+
+    def __init__(self, instance_id: str, status: str):
+        self.instance_id = instance_id
+        self.status = status
+        super().__init__(f"workflow instance {instance_id!r} already ended with status {status}")
+
+
+class WorkflowAlreadyCompletedError(WorkflowAlreadyEndedError):
+    """The target instance is completed."""
+
+    def __init__(self, instance_id: str):
+        super().__init__(instance_id, "completed")
+
+
+class WorkflowAlreadyFailedError(WorkflowAlreadyEndedError):
+    """The target instance is failed."""
+
+    def __init__(self, instance_id: str):
+        super().__init__(instance_id, "failed")
+
+
+class WorkflowAlreadyCancelledError(WorkflowAlreadyEndedError):
+    """The target instance is cancelled."""
+
+    def __init__(self, instance_id: str):
+        super().__init__(instance_id, "cancelled")
+
+
+class RequestRejectedError(Exception):
+    """A workflow rejected a request; carries its reason."""
+
+    def __init__(self, instance_id: str, name: str, request_id: str, reason: str):
+        self.instance_id = instance_id
+        self.name = name
+        self.request_id = request_id
+        self.reason = reason
+        super().__init__(
+            f"request {request_id!r} to instance {instance_id} under {name!r} rejected: {reason}"
+        )
+
+
+class RequestUnansweredError(Exception):
+    """A workflow instance ended before answering a request; carries its status."""
+
+    def __init__(self, instance_id: str, name: str, request_id: str, status: str):
+        self.instance_id = instance_id
+        self.name = name
+        self.request_id = request_id
+        self.status = status
+        super().__init__(
+            f"request {request_id!r} to instance {instance_id} under {name!r} unanswered: "
+            f"instance ended with status {status}"
+        )
+
+
 class AppNotRunningError(Exception):
     """The app refuses an incoming event: it is not initialized, or it shuts
     down. The sender sends the event again (HTTP 503)."""

@@ -64,6 +64,10 @@ nav = [
     { "Transactional Outbox" = "core-features/transactional-outbox.md" },
     { "Automatic Retry" = "core-features/retry.md" },
     { "Message Passing" = "core-features/messages.md" },
+    { "Sending from Outside Workflows" = "core-features/external-messages.md" },
+    { "Requests and Values" = "core-features/requests-values.md" },
+    { "Patching" = "core-features/patching.md" },
+    { "History Stats" = "core-features/history-stats.md" },
     { "Durable Execution" = [
       { "Deterministic Replay" = "core-features/durable-execution/replay.md" },
     ]},

@@ -156,6 +156,15 @@ class WorkflowContext:
         # an ordinary workflow failure.
         self._run_abort_error: RunAbortedError | None = None
 
+        # Patch decision state (SEMANTICS §2b): the row ids of the history
+        # entries this run can replay, the furthest entry it has consumed,
+        # the patch markers the history holds, and this run's answers.
+        self._patch_recorded_seqs: dict[str, int] = {}
+        self._patch_max_recorded_seq = 0
+        self._patch_replayed_seq = 0
+        self._patch_markers: set[str] = set()
+        self._patch_memo: dict[str, bool] = {}
+
     @property
     def _activity_depth(self) -> int:
         """How many activity bodies of this context the current asyncio task is in."""
@@ -253,10 +262,28 @@ class WorkflowContext:
 
         history = await self.storage.get_history(self.instance_id)
 
+        replayable_types = {
+            "ActivityCompleted",
+            "ActivityFailed",
+            "EventReceived",
+            "ChannelMessageReceived",
+            "TimerExpired",
+            "MessageTimeout",
+        }
         for event in history:
             activity_id = event["activity_id"]
             event_type = event["event_type"]
             event_data = event["event_data"]
+            row_id = int(event.get("id") or 0)
+
+            if event_type in replayable_types:
+                self._patch_recorded_seqs[activity_id] = row_id
+                if row_id > self._patch_max_recorded_seq:
+                    self._patch_max_recorded_seq = row_id
+            elif event_type == "PatchMarker" and isinstance(event_data, dict):
+                patch_id = event_data.get("patch_id")
+                if isinstance(patch_id, str) and patch_id:
+                    self._patch_markers.add(patch_id)
 
             # Track executed activity IDs
             self.executed_activity_ids.add(activity_id)
@@ -351,6 +378,9 @@ class WorkflowContext:
             Tuple of (found, result) where found is True if result was cached
         """
         if activity_id in self._history_cache:
+            row_id = self._patch_recorded_seqs.get(activity_id)
+            if row_id is not None and row_id > self._patch_replayed_seq:
+                self._patch_replayed_seq = row_id
             return True, self._history_cache[activity_id]
         return False, None
 
@@ -428,6 +458,33 @@ class WorkflowContext:
             True if the channel was subscribed with mode="direct"
         """
         return channel in self._direct_subscriptions
+
+    def _patch_decide(self, patch_id: str) -> tuple[bool, bool]:
+        """Answer a patch question for this run; ``(answer, write_marker)``."""
+        if patch_id in self._patch_memo:
+            return self._patch_memo[patch_id], False
+        if patch_id in self._patch_markers:
+            answer, write_marker = True, False
+        elif self._patch_max_recorded_seq > self._patch_replayed_seq:
+            answer, write_marker = False, False
+        else:
+            answer, write_marker = True, True
+        self._patch_memo[patch_id] = answer
+        return answer, write_marker
+
+    def _patch_memoized(self, patch_id: str) -> bool | None:
+        """The answer this run already gave for patch_id, or None."""
+        return self._patch_memo.get(patch_id)
+
+    async def _append_patch_marker(self, patch_id: str) -> None:
+        """Append one patch marker with this run's fenced history write."""
+        await self.storage.append_history(
+            self.instance_id,
+            activity_id=f"edda.patch:{patch_id}",
+            event_type="PatchMarker",
+            event_data={"patch_id": patch_id},
+            lock_id=self.lock_id,
+        )
 
     async def _record_activity_completed(
         self,

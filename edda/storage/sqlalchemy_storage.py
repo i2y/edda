@@ -2375,7 +2375,7 @@ class SQLAlchemyStorage:
             result = await session.execute(
                 select(WorkflowHistory)
                 .where(WorkflowHistory.instance_id == instance_id)
-                .order_by(WorkflowHistory.created_at.asc())
+                .order_by(WorkflowHistory.id.asc())
             )
             rows = result.scalars().all()
 
@@ -2394,6 +2394,39 @@ class SQLAlchemyStorage:
                 }
                 for row in rows
             ]
+
+    async def get_history_stats(self, instance_id: str) -> tuple[int, int]:
+        """Return the current iteration's history row count and payload bytes.
+
+        Bytes are database bytes, not characters: PostgreSQL ``octet_length``,
+        MySQL ``LENGTH`` and SQLite ``LENGTH(CAST(x AS BLOB))``. PostgreSQL
+        casts first, so the query also works for JSON/JSONB columns.
+        """
+        dialect = self.engine.dialect.name
+        if dialect == "postgresql":
+            sql = (
+                "SELECT COUNT(*), COALESCE(SUM("
+                "COALESCE(octet_length(CAST(event_data AS text)), 0) + "
+                "COALESCE(octet_length(CAST(event_data_binary AS bytea)), 0)"
+                "), 0) FROM workflow_history WHERE instance_id = :i"
+            )
+        elif dialect == "mysql":
+            sql = (
+                "SELECT COUNT(*), COALESCE(SUM("
+                "COALESCE(LENGTH(event_data), 0) + COALESCE(LENGTH(event_data_binary), 0)"
+                "), 0) FROM workflow_history WHERE instance_id = :i"
+            )
+        else:
+            sql = (
+                "SELECT COUNT(*), COALESCE(SUM("
+                "COALESCE(LENGTH(CAST(event_data AS BLOB)), 0) + "
+                "COALESCE(LENGTH(CAST(event_data_binary AS BLOB)), 0)"
+                "), 0) FROM workflow_history WHERE instance_id = :i"
+            )
+        session = self._get_session_for_operation()
+        async with self._session_scope(session) as session:
+            row = (await session.execute(text(sql), {"i": instance_id})).one()
+            return int(row[0]), int(row[1] or 0)
 
     async def archive_history(self, instance_id: str) -> int:
         """
