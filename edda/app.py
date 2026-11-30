@@ -741,6 +741,7 @@ class EddaApp:
                     {},
                     target_instance_id=down["watcher_instance_id"],
                     worker_id=self.worker_id,
+                    wake=self.wake_resumption,
                 )
             except Exception as error:
                 logger.warning(
@@ -1542,6 +1543,7 @@ class EddaApp:
             stored.metadata,
             target_instance_id=stored.target_instance_id,
             worker_id=self.worker_id,
+            wake=self.wake_resumption,
         )
 
     async def _check_expired_timers(self) -> None:

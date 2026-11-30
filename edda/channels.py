@@ -38,7 +38,7 @@ from __future__ import annotations
 import base64
 import logging
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, overload
@@ -685,6 +685,7 @@ async def publish(
                 target_instance_id=target_instance_id,
                 worker_id=effective_worker_id,
                 capability_token=capability_token,
+                wake=_resumption_wake(ctx),
             )
 
         # From workflow code a publish is a recorded step: the message and its
@@ -705,6 +706,13 @@ async def publish(
     )
 
 
+def _resumption_wake(ctx: WorkflowContext) -> Callable[[], None] | None:
+    """The wake of the resumption loop of the process running ctx, if any."""
+    engine = getattr(ctx, "_replay_engine", None)
+    wake: Callable[[], None] | None = getattr(engine, "wake_resumption", None)
+    return wake
+
+
 async def _publish_and_wake(
     storage: StorageProtocol,
     channel: str,
@@ -714,11 +722,13 @@ async def _publish_and_wake(
     target_instance_id: str | None,
     worker_id: str,
     capability_token: str | None,
+    wake: Callable[[], None] | None = None,
 ) -> str:
     """Publish a message and wake its waiting subscribers (after commit
     when called inside a transaction). A message for one instance is stored
     on that instance's direct channel, so no other subscriber sees it.
-    Returns the message ID."""
+    wake is called when a subscriber was delivered to. Returns the message
+    ID."""
     effective_worker_id = worker_id
     if target_instance_id:
         channel = f"{channel}:{target_instance_id}"
@@ -751,6 +761,7 @@ async def _publish_and_wake(
                 _metadata,
                 target_instance_id=_target_instance_id,
                 worker_id=_worker_id,
+                wake=wake,
             )
 
         storage.register_post_commit_callback(deferred_wake)
@@ -764,6 +775,7 @@ async def _publish_and_wake(
             full_metadata,
             target_instance_id=target_instance_id,
             worker_id=effective_worker_id,
+            wake=wake,
         )
 
     return message_id
@@ -778,6 +790,7 @@ async def _wake_waiting_subscribers(
     *,
     target_instance_id: str | None = None,
     worker_id: str,
+    wake: Callable[[], None] | None = None,
 ) -> None:
     """
     Wake up subscribers waiting on a channel.
@@ -796,6 +809,10 @@ async def _wake_waiting_subscribers(
                            (Point-to-Point delivery); channel is then its
                            direct channel "{name}:{target_instance_id}"
         worker_id: Worker ID for Lock-First pattern
+        wake: Called when an instance was delivered to (returned to
+              running): it wakes this process's resumption loop, which
+              otherwise takes the instance at its next poll. NOTIFY does
+              the same on PostgreSQL, and only there.
     """
     if target_instance_id:
         # Point-to-Point delivery: deliver only to specific instance
@@ -808,12 +825,16 @@ async def _wake_waiting_subscribers(
             worker_id=worker_id,
         )
         name = channel.removesuffix(f":{target_instance_id}")
-        if delivered is None and name != channel:
-            await _resume_wait_on_name_alone(storage, target_instance_id, name, worker_id)
+        resumed = delivered is not None
+        if not resumed and name != channel:
+            resumed = await _resume_wait_on_name_alone(storage, target_instance_id, name, worker_id)
+        if resumed and wake is not None:
+            wake()
         return
 
     # Pub/Sub delivery: deliver to all waiting subscribers
     waiting = await storage.get_channel_subscribers_waiting(channel)
+    delivered_any = False
 
     for sub in waiting:
         instance_id = sub["instance_id"]
@@ -832,22 +853,27 @@ async def _wake_waiting_subscribers(
             )
             if result:
                 # Successfully woke one subscriber, stop
+                delivered_any = True
                 break
         else:
             # For broadcast mode, wake all subscribers
-            await storage.deliver_channel_message(
+            if await storage.deliver_channel_message(
                 instance_id=instance_id,
                 channel=channel,
                 message_id=message_id,
                 data=data,
                 metadata=metadata,
                 worker_id=worker_id,
-            )
+            ):
+                delivered_any = True
+
+    if delivered_any and wake is not None:
+        wake()
 
 
 async def _resume_wait_on_name_alone(
     storage: StorageProtocol, instance_id: str, channel: str, worker_id: str
-) -> None:
+) -> bool:
     """Return instance_id to running when it waits on channel alone, after a
     message for it was stored on its direct channel "{channel}:{instance_id}":
     a wait_event that began before targeted messages were stored there, whose
@@ -869,16 +895,18 @@ async def _resume_wait_on_name_alone(
 
     activity_id = await waiting()
     if activity_id is None:
-        return
+        return False
     lock_id = new_lock_identity(worker_id)
     if not await acquire_lock_or_release(storage, instance_id, lock_id):
-        return  # a delivery or a run holds the instance; its next wait_event reads the message
+        return (
+            False  # a delivery or a run holds the instance; its next wait_event reads the message
+        )
     try:
         instance = await storage.get_instance(instance_id)
         if instance is None or instance["status"] != "waiting_for_message":
-            return
+            return False
         if await waiting() != activity_id:
-            return  # the wait ended or changed meanwhile
+            return False  # the wait ended or changed meanwhile
         await storage.begin_transaction()
         try:
             await storage.remove_message_subscription(instance_id, channel)
@@ -887,6 +915,8 @@ async def _resume_wait_on_name_alone(
         except Exception as error:
             await storage.rollback_transaction()
             logger.debug("Could not resume %s for its targeted message: %s", instance_id, error)
+            return False
+        return True
     finally:
         await storage.release_lock(instance_id, lock_id)
 
@@ -950,6 +980,9 @@ async def send_to(
                 metadata=full_metadata,
                 worker_id=ctx.worker_id,
             )
+            wake = _resumption_wake(ctx)
+            if result is not None and wake is not None:
+                wake()
             return result is not None
 
         if not ctx.storage.in_transaction():

@@ -1,10 +1,14 @@
-"""A wait that finds its message already pending wakes the resumption loop."""
+"""A workflow that a message makes runnable is resumed at once, not at the
+resumption loop's next poll, which backs off to half a minute on an idle
+worker (NOTIFY wakes it on PostgreSQL only)."""
 
+import asyncio
 from typing import Any
 
 import pytest
 
-from edda.channels import receive, subscribe
+from edda import EddaApp, workflow
+from edda.channels import _wake_waiting_subscribers, publish, receive, subscribe
 from edda.context import WorkflowContext
 from edda.replay import ReplayEngine
 
@@ -113,3 +117,104 @@ async def test_message_both_checks_miss_is_delivered_once_the_wait_commits(
     assert instance["status"] == "running"
     assert instance["locked_by"] is None
     assert wakes == [1]
+
+
+@pytest.mark.asyncio
+async def test_delivery_to_a_waiting_instance_calls_the_wake(sqlite_storage):
+    engine = ReplayEngine(
+        storage=sqlite_storage,
+        service_name="pending-wake",
+        worker_id="pending-wake-worker",
+    )
+
+    async def waiter(ctx: WorkflowContext) -> dict:
+        await subscribe(ctx, "delivery-wake", mode="broadcast")
+        message = await receive(ctx, "delivery-wake")
+        return {"n": message.data["n"]}
+
+    instance_id = await engine.start_workflow("delivery_wake_waiter", waiter, {})
+    instance = await sqlite_storage.get_instance(instance_id)
+    assert instance is not None
+    assert instance["status"] == "waiting_for_message"
+
+    wakes: list[str] = []
+    message_id = await sqlite_storage.publish_to_channel("delivery-wake", {"n": 1})
+    await _wake_waiting_subscribers(
+        sqlite_storage,
+        "delivery-wake",
+        message_id,
+        {"n": 1},
+        {},
+        worker_id="publisher-worker",
+        wake=lambda: wakes.append("delivered"),
+    )
+    instance = await sqlite_storage.get_instance(instance_id)
+    assert instance is not None
+    assert instance["status"] == "running"
+    assert wakes == ["delivered"]
+
+    # Nobody waits any more: nothing is delivered, and nothing is woken.
+    message_id = await sqlite_storage.publish_to_channel("delivery-wake", {"n": 2})
+    await _wake_waiting_subscribers(
+        sqlite_storage,
+        "delivery-wake",
+        message_id,
+        {"n": 2},
+        {},
+        worker_id="publisher-worker",
+        wake=lambda: wakes.append("again"),
+    )
+    assert wakes == ["delivered"]
+
+
+@pytest.fixture
+async def slow_polling_app(tmp_path):
+    """An app whose resumption loop polls every 30 seconds: only a wake
+    resumes a workflow within a test's time."""
+    app = EddaApp(service_name="wake-test", db_url=f"sqlite:///{tmp_path / 'wake.db'}")
+    await app.initialize()
+    for task in list(app._background_tasks):
+        if task.get_coro().__name__ == "_resume_running_workflows_periodically":
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            app._background_tasks.remove(task)
+    app._background_tasks.append(
+        asyncio.create_task(app._resume_running_workflows_periodically(interval=30))
+    )
+    yield app
+    await app.shutdown()
+
+
+async def _wait_status(app: EddaApp, instance_id: str, status: str, timeout: float) -> None:
+    deadline = asyncio.get_running_loop().time() + timeout
+    while asyncio.get_running_loop().time() < deadline:
+        instance = await app.storage.get_instance(instance_id)
+        if instance is not None and instance["status"] == status:
+            return
+        await asyncio.sleep(0.02)
+    raise AssertionError(f"{instance_id} did not reach {status}")
+
+
+@pytest.mark.parametrize("sender", ["outside", "workflow"])
+async def test_message_resumes_a_waiting_workflow_without_a_poll(slow_polling_app, sender):
+    """Before, the delivery returned the workflow to running and left it for
+    the next poll: a request to an idle worker took about half a minute."""
+    app = slow_polling_app
+
+    @workflow
+    async def poll_free_waiter(ctx: WorkflowContext) -> int:
+        await subscribe(ctx, "poll-free", mode="direct")
+        message = await receive(ctx, "poll-free")
+        return int(message.data["n"])
+
+    @workflow
+    async def poll_free_sender(ctx: WorkflowContext, target: str) -> None:
+        await publish(ctx, "poll-free", {"n": 7}, target_instance_id=target)
+
+    instance_id = await poll_free_waiter.start()
+    await _wait_status(app, instance_id, "waiting_for_message", timeout=5)
+    if sender == "outside":
+        await app.send_to_workflow(instance_id, "poll-free", {"n": 7})
+    else:
+        await poll_free_sender.start(target=instance_id)
+    await _wait_status(app, instance_id, "completed", timeout=5)
