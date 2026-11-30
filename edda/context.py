@@ -125,6 +125,7 @@ class WorkflowContext:
         self.lock_id = lock_id
         self.is_replaying = is_replaying
         self.hooks = hooks
+        self._replay_engine: Any = None
 
         # Activity ID tracking for deterministic replay
         self.executed_activity_ids: set[str] = set()

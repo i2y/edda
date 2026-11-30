@@ -11,7 +11,7 @@ import hashlib
 import inspect
 import logging
 import uuid
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any
 
@@ -63,6 +63,8 @@ class ReplayEngine:
         hooks: Any = None,
         default_retry_policy: Any = None,
         capability_key: bytes | None = None,
+        after_run: Callable[[str, list[dict[str, Any]]], Awaitable[None]] | None = None,
+        wake_resumption: Callable[[], None] | None = None,
     ):
         """
         Initialize the replay engine.
@@ -81,6 +83,8 @@ class ReplayEngine:
         self.hooks = hooks
         self.default_retry_policy = default_retry_policy
         self.capability_key = capability_key
+        self.after_run = after_run
+        self.wake_resumption = wake_resumption
 
     async def _invoke_workflow(
         self,
@@ -315,6 +319,7 @@ class ReplayEngine:
             )
             # Set default retry policy for activity resolution
             ctx._app_retry_policy = self.default_retry_policy
+            ctx._replay_engine = self
             ctx._capability_key = self.capability_key
 
             try:
@@ -505,6 +510,32 @@ class ReplayEngine:
         # A lost lease ended the first run; the instance's new owner continues it.
         return instance_id
 
+    async def perform_after_run(self, instance_id: str) -> None:
+        """Do the post-end work of one instance, never failing its run.
+
+        The DOWN rows are consumed here (exactly once, by deletion). The
+        application callback wakes their waiters and applies supervision
+        consequences such as linked-child cancellation.
+        """
+        try:
+            instance = await self.storage.get_instance(instance_id)
+            if instance is None or instance.get("status") not in (
+                "completed",
+                "failed",
+                "cancelled",
+            ):
+                return
+            downs = await self.storage.emit_actor_down_for_target(instance_id)
+            if self.after_run is not None:
+                await self.after_run(instance_id, downs)
+        except Exception as error:
+            logger.warning(
+                "after-run work for %s failed; the leader sweep remains the backstop: %s",
+                instance_id,
+                error,
+                exc_info=True,
+            )
+
     @asynccontextmanager
     async def _run_under_lock(self, instance_id: str, lock_id: str) -> AsyncIterator[None]:
         """
@@ -520,6 +551,11 @@ class ReplayEngine:
                 yield
         except LockLostError:
             logger.warning("Lock lost during a run of %s; new owner continues", instance_id)
+        finally:
+            # The lock context has released the lease by now: monitor DOWNs
+            # and linked-child cancellation must not run under the ended
+            # run's lock. Failures are logged inside perform_after_run.
+            await self.perform_after_run(instance_id)
 
     async def resume_workflow(
         self,
@@ -655,6 +691,7 @@ class ReplayEngine:
         )
         # Set default retry policy for activity resolution
         ctx._app_retry_policy = self.default_retry_policy
+        ctx._replay_engine = self
         ctx._capability_key = self.capability_key
 
         # Load history for replay
@@ -885,6 +922,7 @@ class ReplayEngine:
             )
             # Set default retry policy for activity resolution
             ctx._app_retry_policy = self.default_retry_policy
+            ctx._replay_engine = self
             ctx._capability_key = self.capability_key
 
             # Load history if replaying
@@ -952,8 +990,12 @@ class ReplayEngine:
             if not lock_acquired:
                 # Another worker has the lock, try to cancel anyway
                 # The storage layer will handle atomicity
-                return await self.storage.cancel_instance(instance_id, cancelled_by)
+                success = await self.storage.cancel_instance(instance_id, cancelled_by)
+                if success:
+                    await self.perform_after_run(instance_id)
+                return success
 
+            cancelled = False
             try:
                 # Re-fetch instance data AFTER acquiring lock
                 logger.debug("Fetching instance data for %s", instance_id)
@@ -974,6 +1016,7 @@ class ReplayEngine:
                 )
                 # Set default retry policy for activity resolution
                 ctx._app_retry_policy = self.default_retry_policy
+                ctx._replay_engine = self
                 ctx._capability_key = self.capability_key
 
                 # Execute compensations to clean up
@@ -990,12 +1033,14 @@ class ReplayEngine:
                     )
                 else:
                     success = await self.storage.cancel_instance(instance_id, cancelled_by)
-
+                cancelled = success
                 return success
 
             finally:
                 # Always release the lock
                 await self.storage.release_lock(instance_id, lock_id)
+                if cancelled:
+                    await self.perform_after_run(instance_id)
 
         except Exception as error:
             # Log error but don't propagate
@@ -1072,6 +1117,7 @@ class ReplayEngine:
                 )
                 # Set default retry policy for activity resolution
                 ctx._app_retry_policy = self.default_retry_policy
+                ctx._replay_engine = self
                 ctx._capability_key = self.capability_key
 
                 # Re-execute compensations (idempotent - skips already executed)

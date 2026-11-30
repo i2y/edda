@@ -160,6 +160,7 @@ async def test_revoke_and_unregister_are_owner_checked_and_recorded(sqlite_stora
     async def owner_workflow(ctx: WorkflowContext) -> dict:
         await actors.register_name(ctx, "phase-b-name")
         _, issued["cap"] = await actors.issue_capability(ctx, "actor", "phase-b-target")
+        await sleep(ctx, 3600)  # stays alive: an ended owner frees the name
         return {}
 
     async def intruder_workflow(ctx: WorkflowContext) -> dict:

@@ -453,6 +453,25 @@ async def auto_resume_stale_workflows_periodically(
                 except Exception as e:
                     logger.error("Failed to emit actor DOWN notifications: %s", e, exc_info=True)
 
+                # Linked-child cancellation backstop: monitors on edda.link.*
+                # whose watcher ended but whose target is still cancellable.
+                try:
+                    links = await storage.list_linked_targets(limit=100)
+                    for link in links:
+                        try:
+                            await replay_engine.cancel_workflow(
+                                link["target_instance_id"], "linked parent ended"
+                            )
+                        except Exception as cancel_error:
+                            logger.error(
+                                "Failed to cancel linked child %s: %s",
+                                link["target_instance_id"],
+                                cancel_error,
+                                exc_info=True,
+                            )
+                except Exception as e:
+                    logger.error("Failed to sweep linked children: %s", e, exc_info=True)
+
                 # Orphan-task reclaim: 'claimed' rows older than the lock
                 # lease were abandoned by a crashed claimant — reopen them.
                 try:

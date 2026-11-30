@@ -218,7 +218,8 @@ async def test_register_name_is_a_recorded_step(sqlite_storage, replay_engine):
 
     assert (await sqlite_storage.get_instance(owner))["output_data"]["result"] == {"me": owner}
     assert (await sqlite_storage.get_instance(thief))["output_data"]["result"] == {"taken": True}
-    assert await sqlite_storage.whereis_actor("billing") == owner
+    # The owner's end freed the name (SEMANTICS §6); the thief's replay did not take it.
+    assert await sqlite_storage.whereis_actor("billing") is None
 
 
 @pytest.mark.asyncio

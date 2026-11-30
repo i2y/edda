@@ -367,10 +367,12 @@ class EddaApp:
         # waits for it (the set also keeps the tasks referenced until done).
         self._event_tasks: set[asyncio.Task[Any]] = set()
         self._event_shutdown_grace = 30.0
+        # Linked children whose cancel waits for their run to release the lock.
+        self._linked_cancel_retries: set[str] = set()
         self._shutting_down = False
 
         # Wake event for notify-triggered background tasks
-        self._resume_wake_event: asyncio.Event | None = None
+        self._resume_wake_event: asyncio.Event | None = asyncio.Event()
         self._outbox_wake_event: asyncio.Event | None = None
 
         # Rate limiting for NOTIFY handlers (to reduce thundering herd)
@@ -637,6 +639,8 @@ class EddaApp:
             hooks=self.hooks,
             default_retry_policy=self.default_retry_policy,
             capability_key=self._capability_key,
+            after_run=self._after_run,
+            wake_resumption=self.wake_resumption,
         )
 
         # Set global replay engine for workflow decorator
@@ -658,6 +662,9 @@ class EddaApp:
                 wake_event=self._outbox_wake_event,
             )
             await self.outbox_relayer.start()
+
+        # Importing the built-in schedules module registers edda.schedule.
+        import edda.schedules  # noqa: F401
 
         # Auto-register all @workflow decorated workflows
         self._auto_register_workflows()
@@ -713,6 +720,101 @@ class EddaApp:
 
         self._initialized = False
         self._shutting_down = False
+
+    def wake_resumption(self) -> None:
+        """Wake this worker's workflow-resumption loop, if it is waiting."""
+        if self._resume_wake_event is not None:
+            self._resume_wake_event.set()
+
+    async def _after_run(self, instance_id: str, downs: list[dict[str, Any]]) -> None:
+        """Wake monitor waiters and cancel linked children after an end."""
+        from edda.channels import _wake_waiting_subscribers
+
+        for down in downs:
+            try:
+                await _wake_waiting_subscribers(
+                    self.storage,
+                    down["channel"],
+                    down["message_id"],
+                    down["data"],
+                    {},
+                    target_instance_id=down["watcher_instance_id"],
+                    worker_id=self.worker_id,
+                )
+            except Exception as error:
+                logger.warning(
+                    "error waking monitor watcher of %s: %s", instance_id, error, exc_info=True
+                )
+        try:
+            links = await self.storage.list_linked_targets(instance_id, 100)
+        except Exception as error:
+            logger.warning(
+                "error listing linked children of %s: %s", instance_id, error, exc_info=True
+            )
+            return
+        await self._cancel_linked_targets(links)
+
+    async def _cancel_linked_targets(self, links: list[dict[str, str]]) -> None:
+        if self.replay_engine is None:
+            return
+        for link in links:
+            target = link["target_instance_id"]
+            reason = f"parent workflow {link['watcher_instance_id']} ended"
+            try:
+                locked = await self._cancel_lock_held(target)
+                if locked:
+                    self._retry_linked_cancel(target, reason)
+                    continue
+                await self.replay_engine.cancel_workflow(target, reason)
+            except Exception as error:
+                logger.warning("error cancelling linked child %s: %s", target, error, exc_info=True)
+
+    async def _cancel_lock_held(self, instance_id: str) -> bool:
+        instance = await self.storage.get_instance(instance_id)
+        return bool(instance is not None and instance.get("locked_by"))
+
+    def _retry_linked_cancel(self, instance_id: str, reason: str) -> None:
+        """Cancel a linked child once its run releases the lock (SEMANTICS §7a).
+
+        One retry per child, from 50 ms doubling to 1 s, for 30 seconds. It
+        stops at shutdown; the leader sweep remains the backstop.
+        """
+        if self._shutting_down or instance_id in self._linked_cancel_retries:
+            return
+        self._linked_cancel_retries.add(instance_id)
+
+        async def retry() -> None:
+            try:
+                delay = 0.05
+                deadline = asyncio.get_running_loop().time() + 30.0
+                while asyncio.get_running_loop().time() < deadline:
+                    await asyncio.sleep(delay)
+                    if self._shutting_down:
+                        return
+                    instance = await self.storage.get_instance(instance_id)
+                    if instance is None or instance.get("status") in (
+                        "completed",
+                        "failed",
+                        "cancelled",
+                    ):
+                        return
+                    if not await self._cancel_lock_held(instance_id):
+                        if self.replay_engine is not None:
+                            await self.replay_engine.cancel_workflow(instance_id, reason)
+                        return
+                    delay = min(delay * 2, 1.0)
+                logger.warning(
+                    "linked child %s is still locked; leaving its cancel to the leader sweep",
+                    instance_id,
+                )
+            except Exception as error:
+                logger.warning(
+                    "error cancelling linked child %s: %s", instance_id, error, exc_info=True
+                )
+            finally:
+                self._linked_cancel_retries.discard(instance_id)
+
+        self._track_event_task(retry())
 
     async def _drain_event_tasks(self) -> None:
         """Wait for the background work of accepted events, and cancel what
@@ -1133,6 +1235,52 @@ class EddaApp:
             timeout_seconds=timeout_seconds,
             response_type=response_type,
         )
+
+    async def create_schedule(self, schedule: Any) -> None:
+        from edda.schedules import create_schedule
+
+        await create_schedule(self, schedule)
+
+    async def update_schedule(self, schedule: Any, *, timeout_seconds: float | None = None) -> None:
+        from edda.schedules import update_schedule
+
+        await update_schedule(self, schedule, timeout_seconds=timeout_seconds)
+
+    async def pause_schedule(
+        self, schedule_id: str, note: str = "", *, timeout_seconds: float | None = None
+    ) -> None:
+        from edda.schedules import pause_schedule
+
+        await pause_schedule(self, schedule_id, note, timeout_seconds=timeout_seconds)
+
+    async def resume_schedule(
+        self, schedule_id: str, note: str = "", *, timeout_seconds: float | None = None
+    ) -> None:
+        from edda.schedules import resume_schedule
+
+        await resume_schedule(self, schedule_id, note, timeout_seconds=timeout_seconds)
+
+    async def trigger_schedule(
+        self, schedule_id: str, *, timeout_seconds: float | None = None
+    ) -> None:
+        from edda.schedules import trigger_schedule
+
+        await trigger_schedule(self, schedule_id, timeout_seconds=timeout_seconds)
+
+    async def delete_schedule(self, schedule_id: str) -> None:
+        from edda.schedules import delete_schedule
+
+        await delete_schedule(self, schedule_id)
+
+    async def describe_schedule(self, schedule_id: str) -> Any:
+        from edda.schedules import describe_schedule
+
+        return await describe_schedule(self, schedule_id)
+
+    async def list_schedules(self) -> list[Any]:
+        from edda.schedules import list_schedules
+
+        return await list_schedules(self)
 
     async def get_value(self, instance_id: str, key: str, default: Any = None) -> Any:
         """Read a value published by an instance with ``set_value``.
@@ -1751,25 +1899,34 @@ class EddaApp:
 
         while True:
             try:
-                if self._notify_enabled and self._resume_wake_event is not None:
-                    # NOTIFY mode: wait for event or timeout
-                    jitter = random.uniform(0, effective_interval * 0.1)
+                if self._resume_wake_event is not None:
+                    # Wait for an explicit wake (child/schedule start, NOTIFY)
+                    # or for the polling fallback. In polling mode the sleep
+                    # length still follows the adaptive backoff below.
+                    if self._notify_enabled:
+                        wait_timeout = effective_interval + random.uniform(
+                            0, effective_interval * 0.1
+                        )
+                    else:
+                        jitter = random.uniform(0, interval * 0.3)
+                        if consecutive_empty > 0:
+                            backoff = min(interval * (2 ** min(consecutive_empty, 5)), 60)
+                        else:
+                            backoff = interval
+                        wait_timeout = backoff + jitter
                     try:
                         await asyncio.wait_for(
                             self._resume_wake_event.wait(),
-                            timeout=effective_interval + jitter,
+                            timeout=wait_timeout,
                         )
-                        # Clear the event for next notification
                         self._resume_wake_event.clear()
-                        logger.debug("Resume task woken by NOTIFY")
+                        logger.debug("Resume task woken")
                     except TimeoutError:
-                        # Fallback polling timeout reached
                         pass
                 else:
-                    # Polling mode: adaptive backoff
+                    # Polling mode without a wake event: adaptive backoff
                     jitter = random.uniform(0, interval * 0.3)
                     if consecutive_empty > 0:
-                        # Exponential backoff: 2s, 4s, 8s, 16s, 32s, max 60s
                         backoff = min(interval * (2 ** min(consecutive_empty, 5)), 60)
                     else:
                         backoff = interval
@@ -1925,6 +2082,8 @@ class EddaApp:
                     finally:
                         # Always release lock
                         await release_claim(instance_id)
+                        if self.replay_engine is not None:
+                            await self.replay_engine.perform_after_run(instance_id)
 
                 except Exception as e:
                     logger.error("Error resuming %s: %s", instance_id, e, exc_info=True)

@@ -989,6 +989,16 @@ class StorageProtocol(Protocol):
         """Publish DOWN messages for terminated monitored actors (leader sweep)."""
         ...
 
+    async def emit_actor_down_for_target(self, target_instance_id: str) -> list[dict[str, Any]]:
+        """Publish the DOWNs of the monitors on one terminated target."""
+        ...
+
+    async def list_linked_targets(
+        self, watcher_instance_id: str = "", limit: int = 100
+    ) -> list[dict[str, str]]:
+        """List cancellable link-monitor targets whose watcher is terminal."""
+        ...
+
     async def grant_capability(
         self,
         capability_id: str,

@@ -1660,6 +1660,7 @@ class SQLAlchemyStorage:
                 "locked_at": instance.locked_at.isoformat() if instance.locked_at else None,
                 "lock_timeout_seconds": instance.lock_timeout_seconds,
                 "sandboxed": bool(instance.sandboxed),
+                "framework": instance.framework,
             }
 
     async def update_instance_status(
@@ -3837,7 +3838,7 @@ class SQLAlchemyStorage:
         emitted = 0
         for _ in range(DOWN_SWEEP_MAX_BATCHES):
             sent, full = await self._emit_actor_down_batch()
-            emitted += sent
+            emitted += len(sent)
             if not full:
                 break
         # A terminated actor's names are freed whether or not anyone monitored it.
@@ -3851,7 +3852,42 @@ class SQLAlchemyStorage:
             )
         return emitted
 
-    async def _emit_actor_down_batch(self) -> tuple[int, bool]:
+    async def emit_actor_down_for_target(self, target_instance_id: str) -> list[dict[str, Any]]:
+        """Publish the DOWNs of the monitors on one terminated target.
+
+        This is the prompt form of ``emit_actor_down_for_terminated``: the
+        runtime that ended the target calls it right after the end commits.
+        Only a monitor row this call deletes gets a DOWN, so overlapping
+        emitters still produce each notification at most once. The returned
+        rows identify the watcher and stored message so the caller can wake
+        waiters without parsing the direct channel name.
+        """
+        async with AsyncSession(self.engine, expire_on_commit=False) as session:
+            status = (
+                await session.execute(
+                    text("SELECT status FROM workflow_instances WHERE instance_id = :i"),
+                    {"i": target_instance_id},
+                )
+            ).scalar_one_or_none()
+        if status not in ("completed", "failed", "cancelled"):
+            return []
+
+        emitted: list[dict[str, Any]] = []
+        while True:
+            batch, full = await self._emit_actor_down_batch(target_instance_id=target_instance_id)
+            emitted.extend(batch)
+            if not full:
+                break
+
+        async with AsyncSession(self.engine, expire_on_commit=False) as session, session.begin():
+            await session.execute(
+                text("DELETE FROM actor_names WHERE instance_id = :i"), {"i": target_instance_id}
+            )
+        return emitted
+
+    async def _emit_actor_down_batch(
+        self, target_instance_id: str | None = None
+    ) -> tuple[list[dict[str, Any]], bool]:
         """One transaction of the DOWN sweep: consume up to DOWN_SWEEP_BATCH
         monitors of terminated targets, each with its DOWN, and free the
         names of their targets. Returns the DOWNs sent and whether it found a
@@ -3859,42 +3895,84 @@ class SQLAlchemyStorage:
         async with AsyncSession(self.engine, expire_on_commit=False) as session, session.begin():
             # The oldest monitors first: overlapping sweeps take the monitors,
             # and the channel locks after them, in the same order.
-            result = await session.execute(
-                text(
-                    "SELECT m.id, m.target_instance_id, m.channel, w.status "
-                    "FROM actor_monitors m "
-                    "JOIN workflow_instances w ON w.instance_id = m.target_instance_id "
-                    "WHERE w.status IN ('completed', 'failed', 'cancelled') "
-                    f"ORDER BY m.id LIMIT {DOWN_SWEEP_BATCH}"
-                )
+            query = (
+                "SELECT m.id, m.watcher_instance_id, m.target_instance_id, m.channel, w.status "
+                "FROM actor_monitors m "
+                "JOIN workflow_instances w ON w.instance_id = m.target_instance_id "
+                "WHERE w.status IN ('completed', 'failed', 'cancelled') "
             )
+            params: dict[str, Any] = {}
+            if target_instance_id is not None:
+                query += "AND m.target_instance_id = :target "
+                params["target"] = target_instance_id
+            query += f"ORDER BY m.id LIMIT {DOWN_SWEEP_BATCH}"
+            result = await session.execute(text(query), params)
             monitors = result.all()
 
-            emitted = 0
-            for m_id, target_id, channel, status in monitors:
+            messages: list[dict[str, Any]] = []
+            for m_id, watcher_id, target_id, channel, status in monitors:
                 deleted = await session.execute(
                     text("DELETE FROM actor_monitors WHERE id = :i"), {"i": m_id}
                 )
                 if deleted.rowcount != 1:  # type: ignore[attr-defined]
                     continue  # another sweep emitted this DOWN
-                payload = json.dumps({"type": "DOWN", "actor": target_id, "status": status})
+                payload_obj = {"type": "DOWN", "actor": target_id, "status": status}
+                payload = json.dumps(payload_obj)
                 await self._lock_channel(session, channel)
+                message_id = str(uuid.uuid4())
                 await session.execute(
                     text(
                         "INSERT INTO channel_messages (channel, message_id, data_type, data) "
                         "VALUES (:c, :m, 'json', :d)"
                     ),
-                    {"c": channel, "m": str(uuid.uuid4()), "d": payload},
+                    {"c": channel, "m": message_id, "d": payload},
                 )
-                emitted += 1
+                messages.append(
+                    {
+                        "watcher_instance_id": watcher_id,
+                        "target_instance_id": target_id,
+                        "channel": channel,
+                        "message_id": message_id,
+                        "data": payload_obj,
+                        "status": status,
+                    }
+                )
             # A watcher that sees a DOWN finds the target's names free (a
             # restarted child registers its name again): they are freed with
             # the first batch that sends a DOWN for the target.
-            for target_id in sorted({row[1] for row in monitors}):
+            for target_id in sorted({row[2] for row in monitors}):
                 await session.execute(
                     text("DELETE FROM actor_names WHERE instance_id = :i"), {"i": target_id}
                 )
-        return emitted, len(monitors) == DOWN_SWEEP_BATCH
+        return messages, len(monitors) == DOWN_SWEEP_BATCH
+
+    async def list_linked_targets(
+        self, watcher_instance_id: str = "", limit: int = 100
+    ) -> list[dict[str, str]]:
+        """List link-monitor targets whose watcher is terminal and whose target
+        is still cancellable (the linked-child cancellation backstop)."""
+        if limit <= 0:
+            limit = 100
+        query = (
+            "SELECT m.watcher_instance_id, m.target_instance_id "
+            "FROM actor_monitors m "
+            "JOIN workflow_instances watcher ON watcher.instance_id = m.watcher_instance_id "
+            "JOIN workflow_instances target ON target.instance_id = m.target_instance_id "
+            "WHERE m.channel LIKE 'edda.link.%' "
+            "AND watcher.status IN ('completed', 'failed', 'cancelled') "
+            "AND target.status IN ('running', 'waiting_for_event', 'waiting_for_timer', "
+            "'waiting_for_message', 'recurred')"
+        )
+        params: dict[str, Any] = {"limit": limit}
+        if watcher_instance_id:
+            query += " AND m.watcher_instance_id = :watcher"
+            params["watcher"] = watcher_instance_id
+        query += " ORDER BY m.id LIMIT :limit"
+        async with AsyncSession(self.engine, expire_on_commit=False) as session:
+            rows = (await session.execute(text(query), params)).all()
+        return [
+            {"watcher_instance_id": str(row[0]), "target_instance_id": str(row[1])} for row in rows
+        ]
 
     # -------------------------------------------------------------------------
     # Capability Methods

@@ -38,6 +38,8 @@ For detailed documentation, visit [https://i2y.github.io/edda/](https://i2y.gith
 - 🌍 **ASGI/WSGI Support**: Deploy with your preferred server (uvicorn, gunicorn, uWSGI)
 - 🩹 **Patching**: Deploy workflow-code branches safely while older instances finish on their recorded path
 - 🔎 **History Stats**: Inspect current-iteration history size through a replay-safe recorded step
+- 👪 **Child Workflows**: Start linked or detached child workflows with durable results and cancellation propagation
+- 📅 **Schedules**: Durable cron and interval schedules with overlap policies, catch-up, and synchronous controls
 - 📤 **External Messages**: Send direct or broadcast channel messages from application code
 - 📨 **Requests & Values**: Durable request/reply and published actor values shared with Romancy and Shikibu
 

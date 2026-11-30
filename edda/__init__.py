@@ -32,17 +32,24 @@ from edda.channels import (
     wait_timer,
     wait_until,
 )
+from edda.children import ChildWorkflow, execute_child, start_child
 from edda.compensation import compensation, on_failure, register_compensation
 from edda.context import WorkflowContext
 from edda.exceptions import (
     ActorNameTakenError,
+    ChildWorkflowCancelledError,
+    ChildWorkflowError,
+    ChildWorkflowFailedError,
     CursorNotFoundError,
+    InstanceExistsError,
     InvalidArgumentError,
     NotOwnerError,
     RequestRejectedError,
     RequestUnansweredError,
     RetryExhaustedError,
     RunAbortedError,
+    ScheduleExistsError,
+    ScheduleNotFoundError,
     TerminalError,
     WorkflowAlreadyCancelledError,
     WorkflowAlreadyCompletedError,
@@ -56,6 +63,7 @@ from edda.outbox import OutboxRelayer, send_event_transactional
 from edda.patching import patched
 from edda.requests import IncomingRequest, receive_request
 from edda.retry import RetryPolicy
+from edda.schedules import Schedule, ScheduleDescription, ScheduleRun
 from edda.values import set_value
 from edda.workflow import workflow
 from edda.wsgi import create_wsgi_app
@@ -95,6 +103,18 @@ __all__ = [
     "receive_request",
     "IncomingRequest",
     "set_value",
+    "start_child",
+    "execute_child",
+    "ChildWorkflow",
+    "ChildWorkflowError",
+    "ChildWorkflowFailedError",
+    "ChildWorkflowCancelledError",
+    "InstanceExistsError",
+    "Schedule",
+    "ScheduleRun",
+    "ScheduleDescription",
+    "ScheduleExistsError",
+    "ScheduleNotFoundError",
     # Compensation
     "compensation",
     "register_compensation",

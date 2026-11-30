@@ -246,8 +246,14 @@ async def app_request(
     request_id: str | None = None,
     timeout_seconds: float | None = None,
     response_type: type[BaseModel] | None = None,
+    request_channel: str | None = None,
 ) -> Any:
-    """Send a request to an instance and wait for its durable answer."""
+    """Send a request to an instance and wait for its durable answer.
+
+    ``request_channel`` is the logical direct channel the request is sent on;
+    the standard request protocol uses ``durax.request.{name}``, while
+    framework-internal controls such as schedules use their own channel.
+    """
     app._raise_if_not_running()
     if not instance_id:
         raise InvalidArgumentError("empty instance ID")
@@ -267,7 +273,7 @@ async def app_request(
         return _answer_from_final(instance_id, name, request_id, final, response_type)
     if not accepted:
         wire = {"id": request_id, "data": payload}
-        await app.send_to_workflow(instance_id, request_channel_name(name), wire)
+        await app.send_to_workflow(instance_id, request_channel or request_channel_name(name), wire)
 
     deadline = None if timeout_seconds is None else time.monotonic() + timeout_seconds
     poll = 0.050

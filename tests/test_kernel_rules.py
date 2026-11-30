@@ -434,6 +434,7 @@ async def test_actor_name_taken_is_recorded_as_the_kernel_error_class(sqlite_sto
 
     async def owner_workflow(ctx: WorkflowContext) -> dict:
         await actors.register_name(ctx, "phase-a-name")
+        await sleep(ctx, 3600)  # stays alive: an ended owner frees the name
         return {}
 
     async def thief_workflow(ctx: WorkflowContext) -> dict:

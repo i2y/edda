@@ -68,6 +68,8 @@ nav = [
     { "Requests and Values" = "core-features/requests-values.md" },
     { "Patching" = "core-features/patching.md" },
     { "History Stats" = "core-features/history-stats.md" },
+    { "Child Workflows" = "core-features/child-workflows.md" },
+    { "Schedules" = "core-features/schedules.md" },
     { "Durable Execution" = [
       { "Deterministic Replay" = "core-features/durable-execution/replay.md" },
     ]},

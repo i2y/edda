@@ -39,6 +39,9 @@ class BlockingReplayEngine:
         self.started.set()
         await asyncio.Event().wait()
 
+    async def perform_after_run(self, instance_id: str) -> None:
+        pass
+
 
 async def test_shutdown_releases_the_leader_lock_even_when_not_marked_leader(tmp_path):
     db_path = tmp_path / "leader.db"

@@ -43,7 +43,12 @@ class Activity:
     Supports automatic retry with exponential backoff.
     """
 
-    def __init__(self, func: Callable[..., Any], retry_policy: "RetryPolicy | None" = None):
+    def __init__(
+        self,
+        func: Callable[..., Any],
+        retry_policy: "RetryPolicy | None" = None,
+        transactional: bool = True,
+    ):
         """
         Initialize activity wrapper.
 
@@ -56,6 +61,7 @@ class Activity:
         self.name = func.__name__
         self.is_async = inspect.iscoroutinefunction(func)
         self.retry_policy = retry_policy
+        self.transactional = transactional
         functools.update_wrapper(self, func)
 
     async def __call__(self, ctx: WorkflowContext, *args: Any, **kwargs: Any) -> Any:
@@ -211,6 +217,36 @@ class Activity:
             phase = "begin"
 
             try:
+                if not self.transactional:
+                    phase = "body"
+                    retry_meta = None
+                    if attempt > 1:
+                        retry_metadata.total_duration_ms = int((time.time() - start_time) * 1000)
+                        retry_metadata.total_attempts = attempt
+                        retry_meta = retry_metadata
+                    ctx._activity_depth += 1
+                    try:
+                        if self.is_async:
+                            result = await self.func(ctx, *args, **kwargs)
+                        else:
+                            result = await anyio.to_thread.run_sync(self.func, ctx, *args, **kwargs)
+                    finally:
+                        ctx._activity_depth -= 1
+                    phase = "record"
+                    input_data = {
+                        "args": [to_json_dict(arg) for arg in args],
+                        "kwargs": {k: to_json_dict(v) for k, v in kwargs.items()},
+                    }
+                    async with ctx.transaction():
+                        await ctx._record_activity_completed(
+                            activity_id,
+                            self.name,
+                            to_json_dict(result),
+                            input_data,
+                            retry_meta,
+                        )
+                    return result
+
                 # Execute activity in transaction (one attempt)
                 async with ctx.transaction():
                     phase = "body"
@@ -505,7 +541,10 @@ class Activity:
 
 
 def activity(
-    func: F | None = None, *, retry_policy: "RetryPolicy | None" = None
+    func: F | None = None,
+    *,
+    retry_policy: "RetryPolicy | None" = None,
+    transactional: bool = True,
 ) -> F | Callable[[F], F]:
     """
     Decorator for defining activities (atomic units of work) with automatic retry.
@@ -578,7 +617,7 @@ def activity(
 
     def decorator(f: F) -> F:
         # Create the Activity wrapper with retry policy (supports both sync and async)
-        activity_wrapper = Activity(f, retry_policy=retry_policy)
+        activity_wrapper = Activity(f, retry_policy=retry_policy, transactional=transactional)
 
         # Mark as activity for introspection
         activity_wrapper._is_activity = True  # type: ignore[attr-defined]

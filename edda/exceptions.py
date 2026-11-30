@@ -173,6 +173,45 @@ class RequestUnansweredError(Exception):
         )
 
 
+class InstanceExistsError(Exception):
+    """An instance id that a step would create exists already."""
+
+
+class ChildWorkflowError(Exception):
+    """A child workflow ended without a result."""
+
+    def __init__(self, instance_id: str, status: str, message: str = ""):
+        self.instance_id = instance_id
+        self.status = status
+        self.message = message
+        text = f"child workflow {instance_id} {status}"
+        if message:
+            text += f": {message}"
+        super().__init__(text)
+
+
+class ChildWorkflowFailedError(ChildWorkflowError):
+    """A child workflow failed."""
+
+    def __init__(self, instance_id: str, message: str = ""):
+        super().__init__(instance_id, "failed", message)
+
+
+class ChildWorkflowCancelledError(ChildWorkflowError):
+    """A child workflow was cancelled."""
+
+    def __init__(self, instance_id: str, message: str = ""):
+        super().__init__(instance_id, "cancelled", message)
+
+
+class ScheduleExistsError(Exception):
+    """A live schedule already uses this schedule id."""
+
+
+class ScheduleNotFoundError(Exception):
+    """The schedule does not exist, or its instance has ended."""
+
+
 class AppNotRunningError(Exception):
     """The app refuses an incoming event: it is not initialized, or it shuts
     down. The sender sends the event again (HTTP 503)."""
@@ -202,6 +241,7 @@ _KERNEL_ERROR_CODES: dict[type[BaseException], str] = {
     NotOwnerError: "not_owner",
     CursorNotFoundError: "cursor_not_found",
     InvalidArgumentError: "invalid_argument",
+    InstanceExistsError: "instance_exists",
 }
 
 _KERNEL_ERRORS_BY_CODE = {code: cls for cls, code in _KERNEL_ERROR_CODES.items()}
