@@ -1073,7 +1073,11 @@ class StorageProtocol(Protocol):
         ...
 
     async def claim_task(self, channel: str, claimant: str) -> dict[str, Any] | None:
-        """Atomically claim the oldest open task on channel; None if empty."""
+        """Atomically claim the oldest open task on channel.
+
+        Returns None when no open task can be claimed now; on PostgreSQL and
+        MySQL, open tasks held by claims in progress are skipped.
+        """
         ...
 
     async def complete_task(

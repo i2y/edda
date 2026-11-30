@@ -7,6 +7,11 @@ to verify database compatibility.
 
 import pytest
 
+from tests.task_claim_concurrency import (
+    check_claim_skips_a_task_held_by_a_claim_in_progress,
+    check_six_concurrent_claimers_get_distinct_tasks,
+)
+
 # Re-import all test classes from test_storage
 pytestmark = pytest.mark.usefixtures("mysql_storage")
 
@@ -195,3 +200,13 @@ class TestWorkflowHistory:
             "test_activity:2",
             "test_activity:3",
         ]
+
+
+class TestActorTaskClaimConcurrency:
+    """Concurrent actor-task claims on mysql_storage."""
+
+    async def test_six_concurrent_claimers_get_distinct_tasks(self, mysql_storage):
+        await check_six_concurrent_claimers_get_distinct_tasks(mysql_storage)
+
+    async def test_claim_skips_a_task_held_by_a_claim_in_progress(self, mysql_storage):
+        await check_claim_skips_a_task_held_by_a_claim_in_progress(mysql_storage)

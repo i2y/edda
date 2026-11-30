@@ -75,7 +75,8 @@ async def claim_task(ctx: "WorkflowContext", channel: str) -> dict[str, Any] | N
     """Atomically claim the oldest open task on channel for this instance.
 
     Returns the claimed task dict (id/channel/data/state/claimed_by), or
-    None when no open task exists.
+    None when no open task can be claimed now. On PostgreSQL and MySQL,
+    open tasks held by claims in progress are skipped.
     """
 
     async def _claim() -> dict[str, Any] | None:

@@ -1580,18 +1580,16 @@ class EddaApp:
                 logger.warning("No activity_id in timer for %s, skipping", instance_id)
                 continue
 
-            # Check if workflow is registered in this worker BEFORE acquiring lock
-            # In multi-app environments, another worker may own this workflow
+            # Whether this worker can resume the workflow decides only the
+            # local resume below. The leader consumes every expired timer:
+            # otherwise timers of workflows registered only elsewhere would
+            # never fire, and enough of them at the head of a limited scan
+            # would starve every timer behind them. Once consumed, the running
+            # instance is picked up by the resumption loop of a worker that
+            # registers it.
             from edda.workflow import get_all_workflows
 
-            workflows = get_all_workflows()
-            if workflow_name not in workflows:
-                logger.debug(
-                    "Skipping timer for unregistered workflow: " "instance_id=%s, workflow_name=%s",
-                    instance_id,
-                    workflow_name,
-                )
-                continue  # Let another worker handle it
+            workflow_registered = workflow_name in get_all_workflows()
 
             # Distributed Coroutines: Acquire lock FIRST to prevent race conditions
             # This ensures only ONE pod processes this timer, even if multiple pods
@@ -1663,7 +1661,19 @@ class EddaApp:
                 if not consumed:
                     continue
 
-                # Resume workflow (lock already held by this worker - distributed coroutine pattern)
+                if not workflow_registered:
+                    logger.debug(
+                        "Consumed timer '%s' for %s; workflow '%s' is not registered here",
+                        timer_id,
+                        instance_id,
+                        workflow_name,
+                    )
+                    continue
+
+                # Resume workflow locally (lock already held by this worker -
+                # distributed coroutine pattern). For a workflow registered
+                # elsewhere, the finally below releases this lock and the
+                # resumption loop of its worker picks up the running instance.
                 if self.replay_engine is None:
                     logger.error("Replay engine not initialized")
                     continue
@@ -1737,19 +1747,13 @@ class EddaApp:
                 logger.warning("No workflow_name in subscription for %s, skipping", instance_id)
                 continue
 
-            # Check if workflow is registered in this worker BEFORE acquiring lock
-            # In multi-app environments, another worker may own this workflow
+            # As with timers, registration decides only whether this worker
+            # resumes the instance after consuming its receive timeout. The
+            # timeout itself must be consumed here as well: a worker that
+            # registers the workflow resumes the resulting running instance.
             from edda.workflow import get_all_workflows
 
-            workflows = get_all_workflows()
-            if workflow_name not in workflows:
-                logger.debug(
-                    "Skipping message subscription for unregistered workflow: "
-                    "instance_id=%s, workflow_name=%s",
-                    instance_id,
-                    workflow_name,
-                )
-                continue  # Let another worker handle it
+            workflow_registered = workflow_name in get_all_workflows()
 
             # Lock-First pattern: Try to acquire the lock before processing
             # If we can't get the lock, another worker is processing this workflow
@@ -1839,8 +1843,21 @@ class EddaApp:
                     )
                     continue
 
-                # Resume workflow (lock already held - distributed coroutine pattern)
-                # The workflow will replay and receive() will raise TimeoutError from cached history
+                if not workflow_registered:
+                    logger.debug(
+                        "Consumed receive timeout on channel '%s' for %s; "
+                        "workflow '%s' is not registered here",
+                        channel,
+                        instance_id,
+                        workflow_name,
+                    )
+                    continue
+
+                # Resume workflow locally (lock already held - distributed
+                # coroutine pattern). The workflow will replay and receive()
+                # will raise TimeoutError from cached history. For a workflow
+                # registered elsewhere, the finally below releases this lock
+                # and the resumption loop of its worker picks it up.
                 if self.replay_engine is None:
                     logger.error("Replay engine not initialized")
                     continue

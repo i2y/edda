@@ -5571,16 +5571,28 @@ class SQLAlchemyStorage:
             return res.rowcount or 0  # type: ignore[attr-defined]
 
     async def claim_task(self, channel: str, claimant: str) -> dict[str, Any] | None:
-        """Atomically claim the oldest open task on channel for claimant."""
+        """Atomically claim the oldest open task on channel for claimant.
+
+        Returns None when no open task can be claimed now; on PostgreSQL and
+        MySQL, open tasks held by claims in progress are skipped. The pick,
+        conditional claim and notice share the caller's transaction when one
+        is active. With no active transaction, the first statement autobegins
+        one and this method commits it after the notice insert, so a locking
+        pick holds its row until the claim commits.
+        """
+        pick_sql = (
+            "SELECT id FROM actor_tasks WHERE channel = :c AND state = 'open' "
+            "ORDER BY created_at, id LIMIT 1"
+        )
+        if self.engine.dialect.name in ("postgresql", "mysql"):
+            pick_sql += " FOR UPDATE SKIP LOCKED"
+
         session = self._get_session_for_operation()
         async with self._session_scope(session) as session:
-            for _ in range(3):
+            while True:
                 task_id = (
                     await session.execute(
-                        text(
-                            "SELECT id FROM actor_tasks WHERE channel = :c AND state = 'open' "
-                            "ORDER BY created_at, id LIMIT 1"
-                        ),
+                        text(pick_sql),
                         {"c": channel},
                     )
                 ).scalar_one_or_none()
