@@ -101,6 +101,7 @@ class TestInstanceIdRouting:
         app = EddaApp.__new__(EddaApp)
         app.storage = sqlite_storage_routing
         app.worker_id = "test-worker"
+        app._resume_wake_event = None  # no resumption loop to wake
 
         # Deliver event
         await app._deliver_event_to_waiting_workflows(mock_event)
@@ -171,6 +172,7 @@ class TestInstanceIdRouting:
         app = EddaApp.__new__(EddaApp)
         app.storage = sqlite_storage_routing
         app.worker_id = "test-worker"
+        app._resume_wake_event = None  # no resumption loop to wake
 
         # Deliver event
         await app._deliver_event_to_waiting_workflows(mock_event)
@@ -231,6 +233,7 @@ class TestInstanceIdRouting:
         app = EddaApp.__new__(EddaApp)
         app.storage = sqlite_storage_routing
         app.worker_id = "test-worker"
+        app._resume_wake_event = None  # no resumption loop to wake
 
         # Deliver event - should NOT raise, just skip
         await app._deliver_event_to_waiting_workflows(mock_event)
@@ -289,6 +292,7 @@ class TestInstanceIdRouting:
         app = EddaApp.__new__(EddaApp)
         app.storage = sqlite_storage_routing
         app.worker_id = "test-worker"
+        app._resume_wake_event = None  # no resumption loop to wake
 
         # Deliver event - should NOT deliver (no subscription for order.shipped)
         await app._deliver_event_to_waiting_workflows(mock_event)
@@ -338,6 +342,7 @@ class TestInstanceIdRouting:
         app = EddaApp.__new__(EddaApp)
         app.storage = sqlite_storage_routing
         app.worker_id = "test-worker"
+        app._resume_wake_event = None  # no resumption loop to wake
 
         # Deliver event
         await app._deliver_event_to_waiting_workflows(event)
