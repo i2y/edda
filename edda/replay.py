@@ -411,6 +411,8 @@ class ReplayEngine:
                 )
                 if not registered:
                     self._wake_for_pending_message(instance_id)
+                else:
+                    await self._recheck_channel_wait(instance_id, [exc.channel, *exc.also_channels])
 
                 # Status is updated to 'waiting_for_message' atomically
                 # by register_channel_receive_and_release_lock()
@@ -522,6 +524,47 @@ class ReplayEngine:
         logger.debug("Wait of %s found a pending message; waking resumption", instance_id)
         if self.wake_resumption is not None:
             self.wake_resumption()
+
+    async def _recheck_channel_wait(self, instance_id: str, channels: list[str]) -> None:
+        """Deliver a message that a publish committed while the wait was registered.
+
+        The registration checks for pending messages in its own transaction,
+        and a publish delivers to the waiters it finds after its commit, but
+        both can miss: the registration's check can run before the publish
+        commits, and the publisher's delivery, which needs the instance's
+        lock, can run while the run still holds it. This check runs after the
+        registration commits, so it sees such a publish; a publish that
+        commits later finds the wait itself. Without it the message waited
+        for the leader's requeue sweep. A child that ends right after it
+        starts races its parent's wait this way.
+        """
+        for channel in dict.fromkeys(channels):
+            try:
+                pending = await self.storage.get_pending_channel_messages(instance_id, channel)
+                if not pending:
+                    continue
+                # Lock-first, like the publisher's delivery, which it may race.
+                delivered = await self.storage.deliver_channel_message(
+                    instance_id=instance_id,
+                    channel=channel,
+                    message_id=str(pending[0]["message_id"]),
+                    data=pending[0]["data"],
+                    metadata=pending[0]["metadata"],
+                    worker_id=new_lock_identity(self.worker_id),
+                )
+            except Exception as error:
+                logger.warning(
+                    "Could not check the new wait of %s for a pending message; "
+                    "the requeue sweep delivers it: %s",
+                    instance_id,
+                    error,
+                    exc_info=True,
+                )
+                return
+            if delivered is not None and self.wake_resumption is not None:
+                self.wake_resumption()
+            # Delivered here, or another delivery holds the lock and ends the wait.
+            return
 
     async def perform_after_run(self, instance_id: str) -> None:
         """Do the post-end work of one instance, never failing its run.
@@ -770,6 +813,8 @@ class ReplayEngine:
             )
             if not registered:
                 self._wake_for_pending_message(instance_id)
+            else:
+                await self._recheck_channel_wait(instance_id, [exc.channel, *exc.also_channels])
 
             # Status is updated to 'waiting_for_message' atomically
             # by register_channel_receive_and_release_lock()
