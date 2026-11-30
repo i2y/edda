@@ -401,7 +401,7 @@ class ReplayEngine:
                 # Atomically register channel receive and release lock (distributed coroutines)
                 # This ensures subscription is registered and lock is released in a single transaction
                 # so ANY worker can resume the workflow when the message arrives
-                await self.storage.register_channel_receive_and_release_lock(
+                registered = await self.storage.register_channel_receive_and_release_lock(
                     instance_id=instance_id,
                     worker_id=lock_id,
                     channel=exc.channel,
@@ -409,6 +409,8 @@ class ReplayEngine:
                     timeout_seconds=exc.timeout_seconds,
                     also_channels=exc.also_channels,
                 )
+                if not registered:
+                    self._wake_for_pending_message(instance_id)
 
                 # Status is updated to 'waiting_for_message' atomically
                 # by register_channel_receive_and_release_lock()
@@ -509,6 +511,17 @@ class ReplayEngine:
 
         # A lost lease ended the first run; the instance's new owner continues it.
         return instance_id
+
+    def _wake_for_pending_message(self, instance_id: str) -> None:
+        """Wake the resumption loop for a wait that was not registered.
+
+        A message arrived between the receive's check and the registration,
+        so the instance stays running with its lock released. The loop takes
+        it now instead of at its next poll, which can be a minute away.
+        """
+        logger.debug("Wait of %s found a pending message; waking resumption", instance_id)
+        if self.wake_resumption is not None:
+            self.wake_resumption()
 
     async def perform_after_run(self, instance_id: str) -> None:
         """Do the post-end work of one instance, never failing its run.
@@ -747,7 +760,7 @@ class ReplayEngine:
             _raise_if_task_cancelled()
             # Workflow is waiting for a message on a channel (again)
             # Atomically register channel receive and release lock (distributed coroutines)
-            await self.storage.register_channel_receive_and_release_lock(
+            registered = await self.storage.register_channel_receive_and_release_lock(
                 instance_id=instance_id,
                 worker_id=lock_id,
                 channel=exc.channel,
@@ -755,6 +768,8 @@ class ReplayEngine:
                 timeout_seconds=exc.timeout_seconds,
                 also_channels=exc.also_channels,
             )
+            if not registered:
+                self._wake_for_pending_message(instance_id)
 
             # Status is updated to 'waiting_for_message' atomically
             # by register_channel_receive_and_release_lock()
