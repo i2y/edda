@@ -21,6 +21,19 @@ logger = logging.getLogger(__name__)
 T = TypeVar("T")
 
 
+def raise_if_cancel_requested() -> None:
+    """Raise CancelledError if the current task has been asked to cancel.
+
+    A run cancelled in the middle of a statement can surface its database
+    driver's error instead of CancelledError, and workflow code can catch the
+    cancellation. A background loop that catches Exception would then go on
+    running, and shutdown, which waits for the loop, would never return.
+    """
+    task = asyncio.current_task()
+    if task is not None and task.cancelling() > 0:
+        raise asyncio.CancelledError
+
+
 def new_lock_identity(worker_id: str) -> str:
     """
     Generate an epoch-bearing lock-holder identity.
@@ -426,6 +439,7 @@ async def auto_resume_stale_workflows_periodically(
     """
     with suppress(asyncio.CancelledError):
         while True:
+            raise_if_cancel_requested()
             # Add jitter to prevent thundering herd
             jitter = random.uniform(0, interval * 0.3)
             await asyncio.sleep(interval + jitter)
@@ -463,6 +477,7 @@ async def auto_resume_stale_workflows_periodically(
                                 link["target_instance_id"], "linked parent ended"
                             )
                         except Exception as cancel_error:
+                            raise_if_cancel_requested()
                             logger.error(
                                 "Failed to cancel linked child %s: %s",
                                 link["target_instance_id"],
@@ -554,6 +569,7 @@ async def auto_resume_stale_workflows_periodically(
                             await replay_engine.resume_by_name(instance_id, workflow_name)
                             logger.info("Successfully resumed workflow: %s", instance_id)
                         except Exception as e:
+                            raise_if_cancel_requested()
                             # Log error but continue with other workflows
                             logger.error(
                                 "Failed to auto-resume workflow %s: %s",
@@ -562,6 +578,7 @@ async def auto_resume_stale_workflows_periodically(
                                 exc_info=True,
                             )
             except Exception as e:
+                raise_if_cancel_requested()
                 logger.error("Failed to cleanup stale locks: %s", e, exc_info=True)
 
 

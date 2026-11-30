@@ -43,6 +43,28 @@ class BlockingReplayEngine:
         pass
 
 
+class CancelIntoErrorReplayEngine(BlockingReplayEngine):
+    """A run whose cancellation comes out as another error.
+
+    A database driver interrupted in the middle of a statement can raise its
+    own error instead of CancelledError.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.converts = True
+
+    async def resume_by_name(self, instance_id: str, *_args: Any, **_kwargs: Any) -> None:
+        self.instance_id = instance_id
+        self.started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            if self.converts:
+                raise RuntimeError("connection invalidated mid-statement") from None
+            raise
+
+
 async def test_shutdown_releases_the_leader_lock_even_when_not_marked_leader(tmp_path):
     db_path = tmp_path / "leader.db"
     app = EddaApp(service_name="leader-test", db_url=f"sqlite:///{db_path}")
@@ -174,3 +196,69 @@ async def test_workflow_lock_acquisition_interrupted_after_commit_releases_the_l
     instance = await sqlite_storage.get_instance(instance_id)
     assert instance is not None
     assert instance["locked_by"] is None
+
+
+async def test_cancelled_batch_resume_stops_when_the_run_turns_the_cancel_into_an_error(
+    sqlite_storage, create_test_instance, monkeypatch
+):
+    _only_test_workflow(monkeypatch)
+    first = await create_test_instance(
+        instance_id="cancel-error-a",
+        workflow_name="test_workflow",
+        input_data={},
+    )
+    second = await create_test_instance(
+        instance_id="cancel-error-b",
+        workflow_name="test_workflow",
+        input_data={},
+    )
+    replay = CancelIntoErrorReplayEngine()
+    app = _unit_app(sqlite_storage, replay)
+
+    task = asyncio.create_task(app._resume_running_workflows())
+    await asyncio.wait_for(replay.started.wait(), timeout=1)
+    task.cancel()
+    # Before, the error was logged as a failed resume and the batch went on
+    # to the next claimed instance.
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=2)
+
+    not_started = second if replay.instance_id == first else first
+    instance = await sqlite_storage.get_instance(not_started)
+    assert instance is not None
+    assert instance["locked_by"] is None
+
+
+async def test_resume_loop_ends_when_a_run_turns_the_cancel_into_an_error(
+    sqlite_storage, create_test_instance, monkeypatch
+):
+    _only_test_workflow(monkeypatch)
+    await create_test_instance(
+        instance_id="cancel-loop-a",
+        workflow_name="test_workflow",
+        input_data={},
+    )
+    await create_test_instance(
+        instance_id="cancel-loop-b",
+        workflow_name="test_workflow",
+        input_data={},
+    )
+    replay = CancelIntoErrorReplayEngine()
+    app = _unit_app(sqlite_storage, replay)
+    app._resume_wake_event = None
+
+    loop = asyncio.create_task(app._resume_running_workflows_periodically(interval=0.01))
+    try:
+        await asyncio.wait_for(replay.started.wait(), timeout=5)
+        loop.cancel()
+        # shutdown() waits for this task. Before, the loop logged the error
+        # and kept polling, so shutdown never returned.
+        done, _ = await asyncio.wait({loop}, timeout=3)
+        assert loop in done
+        assert loop.cancelled()
+    finally:
+        # Let a loop that is still running end, so a failure does not hang.
+        replay.converts = False
+        if not loop.done():
+            loop.cancel()
+            await asyncio.wait({loop}, timeout=3)

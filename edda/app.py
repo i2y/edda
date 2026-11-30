@@ -35,6 +35,7 @@ from edda.locking import (
     auto_resume_stale_workflows_periodically,
     generate_worker_id,
     new_lock_identity,
+    raise_if_cancel_requested,
 )
 from edda.media_types import is_json_media_type, media_type
 from edda.outbox.relayer import OutboxRelayer
@@ -1567,6 +1568,7 @@ class EddaApp:
         logger.debug("Found %d expired timer(s)", len(expired_timers))
 
         for timer in expired_timers:
+            raise_if_cancel_requested()
             instance_id = timer["instance_id"]
             timer_id = timer["timer_id"]
             workflow_name = timer["workflow_name"]
@@ -1675,6 +1677,7 @@ class EddaApp:
                 )
 
             except Exception as e:
+                raise_if_cancel_requested()
                 logger.error("Error resuming workflow %s: %s", instance_id, e, exc_info=True)
 
             finally:
@@ -1695,9 +1698,11 @@ class EddaApp:
         """
         while True:
             try:
+                raise_if_cancel_requested()
                 await asyncio.sleep(interval)
                 await self._check_expired_timers()
             except Exception as e:
+                raise_if_cancel_requested()
                 logger.error("Error in periodic timer check: %s", e, exc_info=True)
 
     async def _check_expired_message_subscriptions(self) -> None:
@@ -1720,6 +1725,7 @@ class EddaApp:
         logger.debug("Found %d expired message subscriptions", len(expired))
 
         for subscription in expired:
+            raise_if_cancel_requested()
             instance_id = subscription["instance_id"]
             channel = subscription["channel"]
             timeout_at = subscription["timeout_at"]
@@ -1848,6 +1854,7 @@ class EddaApp:
                 )
 
             except Exception as e:
+                raise_if_cancel_requested()
                 logger.error("Error processing timeout for %s: %s", instance_id, e, exc_info=True)
 
             finally:
@@ -1866,9 +1873,11 @@ class EddaApp:
         """
         while True:
             try:
+                raise_if_cancel_requested()
                 await asyncio.sleep(interval)
                 await self._check_expired_message_subscriptions()
             except Exception as e:
+                raise_if_cancel_requested()
                 logger.error("Error in periodic timeout check: %s", e, exc_info=True)
 
     async def _resume_running_workflows_periodically(self, interval: int = 1) -> None:
@@ -1899,6 +1908,7 @@ class EddaApp:
 
         while True:
             try:
+                raise_if_cancel_requested()
                 if self._resume_wake_event is not None:
                     # Wait for an explicit wake (child/schedule start, NOTIFY)
                     # or for the polling fallback. In polling mode the sleep
@@ -1938,6 +1948,7 @@ class EddaApp:
                 else:
                     consecutive_empty = 0
             except Exception as e:
+                raise_if_cancel_requested()
                 consecutive_empty = 0  # Reset on error
                 logger.error("Error in periodic resume check: %s", e, exc_info=True)
 
@@ -2059,6 +2070,7 @@ class EddaApp:
 
         try:
             for workflow_info in resumable:
+                raise_if_cancel_requested()
                 # Batch limit for load balancing across workers
                 if processed_count >= effective_batch:
                     break
@@ -2086,6 +2098,7 @@ class EddaApp:
                             await self.replay_engine.perform_after_run(instance_id)
 
                 except Exception as e:
+                    raise_if_cancel_requested()
                     logger.error("Error resuming %s: %s", instance_id, e, exc_info=True)
         except asyncio.CancelledError:
             # A claimed run that never started owns no lease of its own; hand
