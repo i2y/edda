@@ -405,7 +405,7 @@ In production environments with long-running EddaApp instances (e.g., FastAPI/uv
 - **Crash detection**: Edda's background task checks for stale locks every 60 seconds
 - **Auto-resume**: Crashed workflows are automatically resumed when their lock timeout expires
   - Both normal execution and rollback execution are automatically resumed
-  - Default timeout: 5 minutes (300 seconds)
+  - The lock timeout (`lock_timeout_seconds`) is 5 minutes by default (300 seconds)
   - Customizable at 3 levels: runtime (`start(lock_timeout_seconds=X)`), decorator (`@workflow(lock_timeout_seconds=Y)`), or global default
   - See [Lock Timeout Customization](../core-features/workflows-activities.md#lock-timeout-customization) for details
   - Workflows resume from their last checkpoint using deterministic replay
@@ -438,7 +438,7 @@ instance_id = await order_processing_workflow.start(input=order)
 # → shipping: ❌ not executed
 
 # Server restarts (automatic or manual)
-# → Edda's background task detects stale workflow (lock > 5 minutes)
+# → Edda's background task detects the expired lock (5 minutes by default)
 # → Automatically resumes workflow from last checkpoint
 # → inventory reservation: ⚡ replayed from history (instant)
 # → payment: ⚡ replayed from history (instant)

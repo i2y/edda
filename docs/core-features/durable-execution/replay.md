@@ -591,7 +591,7 @@ async with workflow_lock(storage, instance_id, worker_id, timeout_seconds=300):
 
 Features:
 
-- **5-minute timeout** by default (prevents indefinite locks)
+- **5-minute lock timeout by default** (`lock_timeout_seconds` can override it; prevents indefinite locks)
 - **Worker ID tracking** (know which worker holds the lock)
 - **Stale lock cleanup** (automatic recovery after crashes)
 

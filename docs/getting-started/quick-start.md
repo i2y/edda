@@ -108,7 +108,7 @@ In production environments with long-running EddaApp instances:
 - **Crash detection**: Edda's background task checks for stale locks every 60 seconds
 - **Auto-resume**: Crashed workflows are automatically resumed when their lock timeout expires
   - Both normal execution and rollback execution are automatically resumed
-  - Default timeout: 5 minutes (300 seconds)
+  - The lock timeout (`lock_timeout_seconds`) is 5 minutes by default (300 seconds)
   - Customizable at 3 levels: runtime (`start(lock_timeout_seconds=X)`), decorator (`@workflow(lock_timeout_seconds=Y)`), or global default
   - See [Lock Timeout Customization](../core-features/workflows-activities.md#lock-timeout-customization) for details
   - Workflows resume from their last checkpoint using deterministic replay
@@ -127,7 +127,7 @@ Workflows in special waiting states are handled differently:
 
 | Workflow State | Recovery Check Interval | When Resumed |
 |----------------|------------------------|--------------|
-| Normal execution or rollback | Every 60 seconds | When lock timeout expires (default: 5 min) |
+| Normal execution or rollback | Every 60 seconds | When lock timeout expires (`lock_timeout_seconds`, 5 minutes by default) |
 | Waiting for event | Immediate (event-driven) | When event arrives |
 | Waiting for timer | Every 10 seconds | When timer expires |
 
@@ -158,7 +158,7 @@ app = EddaApp(
 
 1. Worker process crashes mid-workflow
 2. Lock remains in database (marks workflow as "in-progress")
-3. After 5 minutes, another worker detects the stale lock
+3. After the lock timeout (`lock_timeout_seconds`, 5 minutes by default), another worker detects the stale lock
 4. Workflow automatically resumes from last checkpoint
 5. Previously executed activities skip (cached from history)
 6. Remaining activities execute fresh

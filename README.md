@@ -511,7 +511,7 @@ app = EddaApp(
 
 **Features**:
 - Each workflow instance runs on only one worker at a time (automatic coordination)
-- Automatic stale lock cleanup (5-minute timeout)
+- Automatic stale lock cleanup (`lock_timeout_seconds`: 5 minutes by default)
 - Crashed workflows automatically resume on any available worker
 
 ### Pydantic Integration

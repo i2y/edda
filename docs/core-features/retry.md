@@ -588,7 +588,7 @@ Understanding the difference between **retry** and **crash recovery** is crucial
 |---------|-------|----------------|
 | **Trigger** | Activity failure (exception) | Process crash (infrastructure failure) |
 | **Scope** | Single activity | Entire workflow |
-| **Speed** | Immediate (seconds) | After lock timeout (5 minutes) |
+| **Speed** | Immediate (seconds) | After lock timeout (`lock_timeout_seconds`, 5 minutes by default) |
 | **Mechanism** | Retry loop with backoff | Deterministic replay from history |
 | **Transaction** | Each attempt is new transaction | Replay skips completed activities |
 | **Use case** | Transient errors (network timeout) | Infrastructure failures (container restart) |
@@ -609,7 +609,7 @@ async def order_workflow(ctx: WorkflowContext, order_id: str):
 
     # Step 3: Ship order
     await ship_order(ctx, order_id)
-    # ✅ CRASH RECOVERY: Workflow replays after 5 minutes
+    # ✅ CRASH RECOVERY: Workflow replays after the lock timeout (5 minutes by default)
     # - Step 1 (reserve_inventory): Returns cached result (no re-execution)
     # - Step 2 (process_payment): Returns cached result (no re-execution)
     # - Step 3 (ship_order): Executes fresh (continues from checkpoint)

@@ -163,7 +163,7 @@ async def call_external_api(ctx: WorkflowContext, url: str):
 |---------|-------|----------------|
 | **Trigger** | Activity failure | Process crash |
 | **Scope** | Single activity | Entire workflow |
-| **Speed** | Immediate (seconds) | After lock timeout (5 minutes) |
+| **Speed** | Immediate (seconds) | After lock timeout (`lock_timeout_seconds`, 5 minutes by default) |
 | **Use case** | Transient errors | Infrastructure failures |
 
 **Example:**
@@ -575,7 +575,7 @@ app = EddaApp(
 **Features:**
 
 - ✅ **Exclusive Execution**: Only one worker can execute a workflow instance at a time
-- ✅ **Stale Lock Cleanup**: Automatic cleanup of locks from crashed workers (5-minute timeout)
+- ✅ **Stale Lock Cleanup**: Automatic cleanup of locks from crashed workers (`lock_timeout_seconds`: 5 minutes by default)
 - ✅ **Automatic Resume**: Crashed workflows resume on any available worker
 - ✅ **Registered Workflows Only**: A worker claims only instances of the workflows it has registered
 
@@ -592,7 +592,7 @@ Worker 2: Tries to acquire lock for same instance A
 
 Worker 1: Crashes during execution 💥
 
-Cleanup Task: Detects stale lock (5 minutes old)
+Cleanup Task: Detects expired lock (`lock_timeout_seconds`, 5 minutes by default)
              → Releases lock
              → Marks workflow for resume
 
