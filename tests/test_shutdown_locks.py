@@ -7,8 +7,9 @@ from typing import Any
 import pytest
 from sqlalchemy.ext.asyncio import create_async_engine
 
-from edda import EddaApp
+from edda import EddaApp, WorkflowContext, activity, workflow
 from edda.locking import workflow_lock
+from edda.replay import ReplayEngine
 from edda.storage.sqlalchemy_storage import SQLAlchemyStorage
 
 
@@ -87,7 +88,7 @@ async def test_shutdown_releases_the_leader_lock_even_when_not_marked_leader(tmp
         await storage.close()
 
 
-async def test_cancelled_batch_resume_releases_claimed_instances_not_yet_started(
+async def test_cancelled_resume_releases_the_started_claim_and_leaves_unclaimed_instances_unlocked(
     sqlite_storage, create_test_instance, monkeypatch
 ):
     _only_test_workflow(monkeypatch)
@@ -112,12 +113,13 @@ async def test_cancelled_batch_resume_releases_claimed_instances_not_yet_started
 
     assert replay.instance_id in {first, second}
     not_started = second if replay.instance_id == first else first
-    instance = await sqlite_storage.get_instance(not_started)
-    assert instance is not None
-    assert instance["locked_by"] is None
+    for instance_id in (replay.instance_id, not_started):
+        instance = await sqlite_storage.get_instance(instance_id)
+        assert instance is not None
+        assert instance["locked_by"] is None
 
 
-async def test_claim_cancelled_after_commit_releases_every_claimed_instance(
+async def test_claim_cancelled_after_commit_releases_the_claimed_instance(
     sqlite_storage, create_test_instance, monkeypatch
 ):
     _only_test_workflow(monkeypatch)
@@ -135,9 +137,13 @@ async def test_claim_cancelled_after_commit_releases_every_claimed_instance(
     original_claim = sqlite_storage.claim_resumable_workflows
     claim_committed = asyncio.Event()
     finish_claim = asyncio.Event()
+    claim_limits: list[int | None] = []
+    claimed_instance_ids: list[str] = []
 
     async def claim_then_wait(**kwargs: Any) -> list[dict[str, Any]]:
+        claim_limits.append(kwargs["limit"])
         claimed = await original_claim(**kwargs)
+        claimed_instance_ids.extend(workflow["instance_id"] for workflow in claimed)
         claim_committed.set()
         await finish_claim.wait()
         return claimed
@@ -151,10 +157,91 @@ async def test_claim_cancelled_after_commit_releases_every_claimed_instance(
     with pytest.raises(asyncio.CancelledError):
         await task
 
+    assert claim_limits == [1]
+    assert len(claimed_instance_ids) == 1
+    assert set(claimed_instance_ids) <= set(instance_ids)
     for instance_id in instance_ids:
         instance = await sqlite_storage.get_instance(instance_id)
         assert instance is not None
         assert instance["locked_by"] is None
+
+
+async def test_resume_claims_each_instance_just_before_it_runs(sqlite_storage, monkeypatch):
+    entered_first_activity = asyncio.Event()
+    release_first_activity = asyncio.Event()
+    activity_entries: list[str] = []
+
+    @activity(transactional=False)
+    async def blocking_step(ctx: WorkflowContext) -> dict[str, bool]:
+        activity_entries.append(ctx.instance_id)
+        entered_first_activity.set()
+        await release_first_activity.wait()
+        return {"ok": True}
+
+    @workflow
+    async def claim_one_at_a_time_workflow(ctx: WorkflowContext) -> dict[str, bool]:
+        return await blocking_step(ctx)
+
+    original_claim = sqlite_storage.claim_resumable_workflows
+    claim_limits: list[int | None] = []
+    claim_identities: list[str] = []
+
+    async def claim_and_record(**kwargs: Any) -> list[dict[str, Any]]:
+        claim_limits.append(kwargs["limit"])
+        claim_identities.append(kwargs["worker_id"])
+        return await original_claim(**kwargs)
+
+    monkeypatch.setattr(sqlite_storage, "claim_resumable_workflows", claim_and_record)
+
+    app = EddaApp(
+        service_name="claim-one-at-a-time",
+        db_url="sqlite+aiosqlite:///:memory:",
+        max_workflows_per_batch=10,
+    )
+    replay = ReplayEngine(
+        storage=sqlite_storage,
+        service_name="claim-one-at-a-time",
+        worker_id=app.worker_id,
+    )
+    app.storage = sqlite_storage
+    app.replay_engine = replay
+
+    instance_ids = [
+        await replay.create_workflow_instance(
+            claim_one_at_a_time_workflow.name,
+            claim_one_at_a_time_workflow.func,
+            {},
+        )
+        for _ in range(3)
+    ]
+
+    task = asyncio.create_task(app._resume_running_workflows())
+    try:
+        await asyncio.wait_for(entered_first_activity.wait(), timeout=1)
+        assert activity_entries
+        running_instance = activity_entries[0]
+
+        for instance_id in instance_ids:
+            if instance_id == running_instance:
+                continue
+            instance = await sqlite_storage.get_instance(instance_id)
+            assert instance is not None
+            assert instance["locked_by"] is None
+
+        release_first_activity.set()
+        assert await asyncio.wait_for(task, timeout=5) == 3
+        assert claim_limits == [1, 1, 1, 1]
+        assert len(set(claim_identities)) == len(claim_identities)
+
+        for instance_id in instance_ids:
+            instance = await sqlite_storage.get_instance(instance_id)
+            assert instance is not None
+            assert instance["status"] == "completed"
+    finally:
+        release_first_activity.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 async def test_workflow_lock_acquisition_interrupted_after_commit_releases_the_lock(

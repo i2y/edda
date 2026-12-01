@@ -301,7 +301,8 @@ class EddaApp:
             notify_fallback_interval: Polling interval in seconds when NOTIFY is enabled.
                                      Used as backup for missed notifications. Default: 30 seconds.
                                      SQLite/MySQL always use their default polling intervals.
-            max_workflows_per_batch: Maximum workflows to process per resume cycle.
+            max_workflows_per_batch: Maximum workflows one resume cycle may run.
+                                    Each instance is claimed just before it runs.
                                     - int: Fixed batch size (default: 10)
                                     - "auto": Scale 10-100 based on queue depth
                                     - "auto:cpu": Scale 10-100 based on CPU utilization (requires psutil)
@@ -2028,7 +2029,9 @@ class EddaApp:
         Find and resume workflows that are ready to run.
 
         Finds workflows with status='running' that don't have a lock,
-        acquires a lock, and resumes them.
+        claims one instance just before running it, and repeats up to the
+        batch limit. Instances later in the cycle are not leased while an
+        earlier one runs.
 
         Uses batch limiting to ensure fair load distribution across workers.
         Supports static batch size and dynamic auto-scaling strategies.
@@ -2037,13 +2040,9 @@ class EddaApp:
             Number of workflows successfully processed (lock acquired and resumed).
         """
         effective_batch = self._max_workflows_per_batch
-        # Atomic batch claim: SKIP LOCKED select + conditional lock update in
-        # one transaction, stamped with an epoch identity so resumed runs and
-        # their fenced writes all share this claim epoch.
-        lock_id = new_lock_identity(self.worker_id)
         from edda.workflow import get_all_workflows
 
-        async def release_claim(instance_id: str) -> None:
+        async def release_claim(instance_id: str, lock_id: str) -> None:
             try:
                 await asyncio.shield(self.storage.release_lock(instance_id, lock_id))
             except Exception as release_error:
@@ -2054,54 +2053,70 @@ class EddaApp:
                     exc_info=True,
                 )
 
-        # Run the claim apart from cancellation. A cancel of the resume loop
-        # must not cut the claim itself short: once it commits, this process is
-        # the only one that knows which instances it claimed.
-        claim_task = asyncio.create_task(
-            self.storage.claim_resumable_workflows(
-                worker_id=lock_id,
-                limit=effective_batch,
-                workflow_names=list(get_all_workflows()),
+        async def claim_one(lock_id: str) -> list[dict[str, Any]]:
+            # Atomic claim: SKIP LOCKED select + conditional lock update in
+            # one transaction, stamped with an epoch identity so the resumed
+            # run and its fenced writes all share this claim epoch.
+            claim_task = asyncio.create_task(
+                self.storage.claim_resumable_workflows(
+                    worker_id=lock_id,
+                    limit=1,
+                    workflow_names=list(get_all_workflows()),
+                )
             )
-        )
-        try:
-            resumable = await asyncio.shield(claim_task)
-        except asyncio.CancelledError:
-            done, _ = await asyncio.wait({claim_task}, timeout=10.0)
-            if claim_task in done:
-                try:
-                    claimed = claim_task.result()
-                except Exception as claim_error:
-                    logger.warning(
-                        "Resumable-workflow claim failed during cancellation: %s",
-                        claim_error,
-                        exc_info=True,
-                    )
+            try:
+                return await asyncio.shield(claim_task)
+            except asyncio.CancelledError:
+                # Run the claim apart from cancellation. A cancel of the
+                # resume loop must not cut the claim itself short: once it
+                # commits, this process is the only one that knows which
+                # instance it claimed.
+                done, _ = await asyncio.wait({claim_task}, timeout=10.0)
+                if claim_task in done:
+                    try:
+                        claimed = claim_task.result()
+                    except Exception as claim_error:
+                        logger.warning(
+                            "Resumable-workflow claim failed during cancellation: %s",
+                            claim_error,
+                            exc_info=True,
+                        )
+                    else:
+                        for workflow_info in claimed:
+                            await release_claim(workflow_info["instance_id"], lock_id)
                 else:
-                    for workflow_info in claimed:
-                        await release_claim(workflow_info["instance_id"])
-            else:
-                logger.warning("Resumable-workflow claim did not finish within 10s of cancellation")
-            raise
+                    logger.warning(
+                        "Resumable-workflow claim did not finish within 10s of cancellation"
+                    )
+                raise
 
         processed_count = 0
-        started: set[str] = set()
+        claimed_count = 0
+        started: set[tuple[str, str]] = set()
+        current_claim: dict[str, Any] | None = None
+        current_lock_id: str | None = None
 
         try:
-            for workflow_info in resumable:
+            while claimed_count < effective_batch:
                 raise_if_cancel_requested()
-                # Batch limit for load balancing across workers
-                if processed_count >= effective_batch:
+                lock_id = new_lock_identity(self.worker_id)
+                resumable = await claim_one(lock_id)
+                if not resumable:
                     break
 
+                claimed_count += len(resumable)
+                workflow_info = resumable[0]
+                current_claim = workflow_info
+                current_lock_id = lock_id
                 instance_id = workflow_info["instance_id"]
                 workflow_name = workflow_info["workflow_name"]
 
+                raise_if_cancel_requested()
                 try:
                     # Row was already claimed atomically by claim_resumable_workflows
                     try:
                         # Mark the run as started before handing it the claim's lock.
-                        started.add(instance_id)
+                        started.add((instance_id, lock_id))
                         # Resume the workflow
                         if self.replay_engine is None:
                             logger.error("ReplayEngine not initialized, skipping %s", instance_id)
@@ -2112,7 +2127,7 @@ class EddaApp:
                         processed_count += 1
                     finally:
                         # Always release lock
-                        await release_claim(instance_id)
+                        await release_claim(instance_id, lock_id)
                         if self.replay_engine is not None:
                             await self.replay_engine.perform_after_run(instance_id)
 
@@ -2122,14 +2137,15 @@ class EddaApp:
         except asyncio.CancelledError:
             # A claimed run that never started owns no lease of its own; hand
             # its claim back before the shutdown continues.
-            for workflow_info in resumable:
-                if workflow_info["instance_id"] not in started:
-                    await release_claim(workflow_info["instance_id"])
+            if current_claim is not None and current_lock_id is not None:
+                instance_id = current_claim["instance_id"]
+                if (instance_id, current_lock_id) not in started:
+                    await release_claim(instance_id, current_lock_id)
             raise
 
         # Update batch size for next cycle (auto modes only)
         if self._batch_size_strategy is not None:
-            self._max_workflows_per_batch = self._calculate_effective_batch_size(len(resumable))
+            self._max_workflows_per_batch = self._calculate_effective_batch_size(claimed_count)
 
         return processed_count
 
