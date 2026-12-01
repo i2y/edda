@@ -8,6 +8,7 @@ import pytest
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from edda import EddaApp, WorkflowContext, activity, workflow
+from edda.exceptions import RunAbortedError
 from edda.locking import workflow_lock
 from edda.replay import ReplayEngine
 from edda.storage.sqlalchemy_storage import SQLAlchemyStorage
@@ -164,6 +165,46 @@ async def test_claim_cancelled_after_commit_releases_the_claimed_instance(
         instance = await sqlite_storage.get_instance(instance_id)
         assert instance is not None
         assert instance["locked_by"] is None
+
+
+async def test_resume_cycle_runs_an_aborted_instance_once(sqlite_storage):
+    """A claim cycle runs each instance at most once. An aborted run leaves its
+    instance ready to claim; claiming it again in the same cycle would replay
+    it up to the batch size each cycle, where the same error may well end
+    every run."""
+    runs: list[str] = []
+
+    @workflow
+    async def aborts_every_run_workflow(ctx: WorkflowContext) -> dict[str, bool]:
+        runs.append(ctx.instance_id)
+        raise RunAbortedError(RuntimeError("storage went away"))
+
+    app = EddaApp(
+        service_name="aborted-once-per-cycle",
+        db_url="sqlite+aiosqlite:///:memory:",
+        max_workflows_per_batch=10,
+    )
+    replay = ReplayEngine(
+        storage=sqlite_storage,
+        service_name="aborted-once-per-cycle",
+        worker_id=app.worker_id,
+    )
+    app.storage = sqlite_storage
+    app.replay_engine = replay
+
+    instance_id = await replay.create_workflow_instance(
+        aborts_every_run_workflow.name,
+        aborts_every_run_workflow.func,
+        {},
+    )
+
+    await asyncio.wait_for(app._resume_running_workflows(), timeout=5)
+
+    assert runs == [instance_id]
+    instance = await sqlite_storage.get_instance(instance_id)
+    assert instance is not None
+    assert instance["status"] == "running"
+    assert instance["locked_by"] is None
 
 
 async def test_resume_claims_each_instance_just_before_it_runs(sqlite_storage, monkeypatch):

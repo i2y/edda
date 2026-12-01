@@ -2093,6 +2093,7 @@ class EddaApp:
         processed_count = 0
         claimed_count = 0
         started: set[tuple[str, str]] = set()
+        run_this_cycle: set[str] = set()
         current_claim: dict[str, Any] | None = None
         current_lock_id: str | None = None
 
@@ -2103,6 +2104,15 @@ class EddaApp:
                 resumable = await claim_one(lock_id)
                 if not resumable:
                     break
+                if resumable[0]["instance_id"] in run_this_cycle:
+                    # A run earlier in this cycle left the instance ready
+                    # again (an aborted run, say), and the same error may
+                    # well end its next run. Hand the claim back and leave
+                    # the instance to the next cycle, as when a cycle claimed
+                    # each instance at most once.
+                    await release_claim(resumable[0]["instance_id"], lock_id)
+                    break
+                run_this_cycle.add(resumable[0]["instance_id"])
 
                 claimed_count += len(resumable)
                 workflow_info = resumable[0]
