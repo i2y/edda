@@ -625,7 +625,8 @@ class StorageProtocol(Protocol):
 
         Returns:
             List of expired timer subscriptions.
-            Each item contains: instance_id, timer_id, expires_at, activity_id, workflow_name
+            Each item contains: id, instance_id, timer_id, expires_at, activity_id,
+            workflow_name
         """
         ...
 
@@ -640,6 +641,18 @@ class StorageProtocol(Protocol):
         Args:
             instance_id: Workflow instance ID
             timer_id: Timer identifier
+        """
+        ...
+
+    async def remove_timer_subscription_by_id(self, timer_row_id: int) -> bool:
+        """
+        Remove one timer subscription row by its primary key.
+
+        Args:
+            timer_row_id: Primary key of the timer subscription row
+
+        Returns:
+            Whether a row was deleted
         """
         ...
 

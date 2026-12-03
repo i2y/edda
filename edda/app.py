@@ -1547,6 +1547,144 @@ class EddaApp:
             wake=self.wake_resumption,
         )
 
+    async def _handle_expired_timer(self, timer: dict[str, Any]) -> None:
+        """Consume one expired timer row and resume its workflow."""
+        raise_if_cancel_requested()
+        instance_id = timer["instance_id"]
+        timer_id = timer["timer_id"]
+        workflow_name = timer["workflow_name"]
+        activity_id = timer.get("activity_id")
+
+        if not activity_id:
+            logger.warning("No activity_id in timer for %s, skipping", instance_id)
+            return
+
+        # Whether this worker can resume the workflow decides only the
+        # local resume below. The leader consumes every expired timer:
+        # otherwise timers of workflows registered only elsewhere would
+        # never fire, and enough of them at the head of a limited scan
+        # would starve every timer behind them. Once consumed, the running
+        # instance is picked up by the resumption loop of a worker that
+        # registers it.
+        from edda.workflow import get_all_workflows
+
+        workflow_registered = workflow_name in get_all_workflows()
+
+        # Distributed Coroutines: Acquire lock FIRST to prevent race conditions
+        # This ensures only ONE pod processes this timer, even if multiple pods
+        # check timers simultaneously
+        lock_id = new_lock_identity(self.worker_id)
+        lock_acquired = await acquire_lock_or_release(
+            self.storage, instance_id, lock_id, timeout_seconds=300
+        )
+
+        if not lock_acquired:
+            logger.debug(
+                "Another worker is processing %s, skipping (lock already held)",
+                instance_id,
+            )
+            return
+
+        try:
+            logger.debug(
+                "Timer '%s' expired for workflow %s (activity_id: %s)",
+                timer_id,
+                instance_id,
+                activity_id,
+            )
+
+            # Consume the exact row the scan read before anything else: a
+            # missing row was consumed by another fire, while a replacement
+            # row with the same timer ID belongs to a later wait. For a
+            # waiting instance, recording the expiration (which allows
+            # deterministic replay: wait_timer() finds this entry and skips
+            # the wait) and flipping it to running happen in the same
+            # transaction. If the resume below fails, the instance is left
+            # running for the resumable sweep instead of waiting_for_timer
+            # with no timer. Timers of terminated instances are dropped,
+            # never resumed.
+            consumed = False
+            await self.storage.begin_transaction()
+            try:
+                row_deleted = await self.storage.remove_timer_subscription_by_id(timer["id"])
+                if not row_deleted:
+                    await self.storage.rollback_transaction()
+                    logger.debug(
+                        "Timer '%s' for %s not consumed (row already consumed)",
+                        timer_id,
+                        instance_id,
+                    )
+                    return
+
+                instance = await self.storage.get_instance(instance_id)
+                status = instance["status"] if instance else None
+                if status == "waiting_for_timer":
+                    await self.storage.append_history(
+                        instance_id,
+                        activity_id=activity_id,
+                        event_type="TimerExpired",
+                        event_data={
+                            "result": None,
+                            "timer_id": timer_id,
+                            "expires_at": timer["expires_at"],
+                        },
+                        lock_id=lock_id,
+                    )
+                    await self.storage.update_instance_status(
+                        instance_id, "running", lock_id=lock_id
+                    )
+                    consumed = True
+                await self.storage.commit_transaction()
+            except Exception as history_error:
+                await self.storage.rollback_transaction()
+                # If history entry already exists (UNIQUE constraint), this timer was already
+                # processed by another worker in a multi-process environment.
+                # Skip workflow resumption to prevent duplicate processing.
+                logger.debug(
+                    "Timer '%s' for %s not consumed (already processed?): %s",
+                    timer_id,
+                    instance_id,
+                    history_error,
+                )
+                return
+            if not consumed:
+                return
+
+            if not workflow_registered:
+                logger.debug(
+                    "Consumed timer '%s' for %s; workflow '%s' is not registered here",
+                    timer_id,
+                    instance_id,
+                    workflow_name,
+                )
+                return
+
+            # Resume workflow locally (lock already held by this worker -
+            # distributed coroutine pattern). For a workflow registered
+            # elsewhere, the finally below releases this lock and the
+            # resumption loop of its worker picks up the running instance.
+            if self.replay_engine is None:
+                logger.error("Replay engine not initialized")
+                return
+
+            await self.replay_engine.resume_by_name(
+                instance_id, workflow_name, already_locked=True, lock_id=lock_id
+            )
+
+            logger.debug(
+                "Resumed workflow %s after timer '%s' expired",
+                instance_id,
+                timer_id,
+            )
+
+        except Exception as e:
+            raise_if_cancel_requested()
+            logger.error("Error resuming workflow %s: %s", instance_id, e, exc_info=True)
+
+        finally:
+            # Always release the lock, even if an error occurred
+            await self.storage.release_lock(instance_id, lock_id)
+
     async def _check_expired_timers(self) -> None:
         """
         Check for expired timers and resume waiting workflows.
@@ -1571,131 +1709,7 @@ class EddaApp:
         logger.debug("Found %d expired timer(s)", len(expired_timers))
 
         for timer in expired_timers:
-            raise_if_cancel_requested()
-            instance_id = timer["instance_id"]
-            timer_id = timer["timer_id"]
-            workflow_name = timer["workflow_name"]
-            activity_id = timer.get("activity_id")
-
-            if not activity_id:
-                logger.warning("No activity_id in timer for %s, skipping", instance_id)
-                continue
-
-            # Whether this worker can resume the workflow decides only the
-            # local resume below. The leader consumes every expired timer:
-            # otherwise timers of workflows registered only elsewhere would
-            # never fire, and enough of them at the head of a limited scan
-            # would starve every timer behind them. Once consumed, the running
-            # instance is picked up by the resumption loop of a worker that
-            # registers it.
-            from edda.workflow import get_all_workflows
-
-            workflow_registered = workflow_name in get_all_workflows()
-
-            # Distributed Coroutines: Acquire lock FIRST to prevent race conditions
-            # This ensures only ONE pod processes this timer, even if multiple pods
-            # check timers simultaneously
-            lock_id = new_lock_identity(self.worker_id)
-            lock_acquired = await acquire_lock_or_release(
-                self.storage, instance_id, lock_id, timeout_seconds=300
-            )
-
-            if not lock_acquired:
-                logger.debug(
-                    "Another worker is processing %s, skipping (lock already held)",
-                    instance_id,
-                )
-                continue
-
-            try:
-                logger.debug(
-                    "Timer '%s' expired for workflow %s (activity_id: %s)",
-                    timer_id,
-                    instance_id,
-                    activity_id,
-                )
-
-                # Consume the timer in one transaction under the lock: remove
-                # the subscription, record the expiration (allows
-                # deterministic replay: wait_timer() finds this entry and
-                # skips the wait) and flip the instance to running. If the
-                # resume below fails, the instance is left running for the
-                # resumable sweep instead of waiting_for_timer with no timer.
-                # Timers of terminated instances are dropped, never resumed.
-                consumed = False
-                await self.storage.begin_transaction()
-                try:
-                    instance = await self.storage.get_instance(instance_id)
-                    status = instance["status"] if instance else None
-                    if status in ("completed", "failed", "cancelled"):
-                        await self.storage.remove_timer_subscription(instance_id, timer_id)
-                    elif status == "waiting_for_timer":
-                        await self.storage.remove_timer_subscription(instance_id, timer_id)
-                        await self.storage.append_history(
-                            instance_id,
-                            activity_id=activity_id,
-                            event_type="TimerExpired",
-                            event_data={
-                                "result": None,
-                                "timer_id": timer_id,
-                                "expires_at": timer["expires_at"],
-                            },
-                            lock_id=lock_id,
-                        )
-                        await self.storage.update_instance_status(
-                            instance_id, "running", lock_id=lock_id
-                        )
-                        consumed = True
-                    await self.storage.commit_transaction()
-                except Exception as history_error:
-                    await self.storage.rollback_transaction()
-                    # If history entry already exists (UNIQUE constraint), this timer was already
-                    # processed by another worker in a multi-process environment.
-                    # Skip workflow resumption to prevent duplicate processing.
-                    logger.debug(
-                        "Timer '%s' for %s not consumed (already processed?): %s",
-                        timer_id,
-                        instance_id,
-                        history_error,
-                    )
-                    continue
-                if not consumed:
-                    continue
-
-                if not workflow_registered:
-                    logger.debug(
-                        "Consumed timer '%s' for %s; workflow '%s' is not registered here",
-                        timer_id,
-                        instance_id,
-                        workflow_name,
-                    )
-                    continue
-
-                # Resume workflow locally (lock already held by this worker -
-                # distributed coroutine pattern). For a workflow registered
-                # elsewhere, the finally below releases this lock and the
-                # resumption loop of its worker picks up the running instance.
-                if self.replay_engine is None:
-                    logger.error("Replay engine not initialized")
-                    continue
-
-                await self.replay_engine.resume_by_name(
-                    instance_id, workflow_name, already_locked=True, lock_id=lock_id
-                )
-
-                logger.debug(
-                    "Resumed workflow %s after timer '%s' expired",
-                    instance_id,
-                    timer_id,
-                )
-
-            except Exception as e:
-                raise_if_cancel_requested()
-                logger.error("Error resuming workflow %s: %s", instance_id, e, exc_info=True)
-
-            finally:
-                # Always release the lock, even if an error occurred
-                await self.storage.release_lock(instance_id, lock_id)
+            await self._handle_expired_timer(timer)
 
     async def _check_expired_timers_periodically(self, interval: int = 10) -> None:
         """

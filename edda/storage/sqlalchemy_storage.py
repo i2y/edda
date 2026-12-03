@@ -2791,11 +2791,13 @@ class SQLAlchemyStorage:
 
         Returns timer info including workflow status to avoid N+1 queries.
         The SQL query already filters by status='waiting_for_timer'.
+        Each item includes the subscription row's primary key as ``id``.
         """
         session = self._get_session_for_operation()
         async with self._session_scope(session) as session:
             result = await session.execute(
                 select(
+                    WorkflowTimerSubscription.id,
                     WorkflowTimerSubscription.instance_id,
                     WorkflowTimerSubscription.timer_id,
                     WorkflowTimerSubscription.expires_at,
@@ -2820,12 +2822,13 @@ class SQLAlchemyStorage:
 
             return [
                 {
-                    "instance_id": row[0],
-                    "timer_id": row[1],
-                    "expires_at": row[2].isoformat(),
-                    "activity_id": row[3],
-                    "workflow_name": row[4],
-                    "status": row[5],  # Always 'waiting_for_timer' due to WHERE clause
+                    "id": row[0],
+                    "instance_id": row[1],
+                    "timer_id": row[2],
+                    "expires_at": row[3].isoformat(),
+                    "activity_id": row[4],
+                    "workflow_name": row[5],
+                    "status": row[6],  # Always 'waiting_for_timer' due to WHERE clause
                 }
                 for row in rows
             ]
@@ -2847,6 +2850,18 @@ class SQLAlchemyStorage:
                 )
             )
             await self._commit_if_not_in_transaction(session)
+
+    async def remove_timer_subscription_by_id(self, timer_row_id: int) -> bool:
+        """Remove one timer subscription row by its primary key."""
+        session = self._get_session_for_operation()
+        async with self._session_scope(session) as session:
+            result = await session.execute(
+                delete(WorkflowTimerSubscription).where(
+                    WorkflowTimerSubscription.id == timer_row_id
+                )
+            )
+            await self._commit_if_not_in_transaction(session)
+            return bool(result.rowcount and result.rowcount > 0)  # type: ignore[attr-defined]
 
     # -------------------------------------------------------------------------
     # Transactional Outbox Methods (prefer external session)
