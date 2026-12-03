@@ -806,7 +806,7 @@ wheels = [
 
 [[package]]
 name = "edda-framework"
-version = "0.20.3"
+version = "0.20.4"
 source = { editable = "." }
 dependencies = [
     { name = "a2wsgi" },
