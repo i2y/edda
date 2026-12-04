@@ -2983,6 +2983,25 @@ class SQLAlchemyStorage:
                 for row in rows
             ]
 
+    async def release_outbox_events(self, event_ids: list[str]) -> None:
+        """Release claimed outbox events back to pending without changing retry_count."""
+        if not event_ids:
+            return
+
+        session = self._get_session_for_operation()
+        async with self._session_scope(session) as session:
+            await session.execute(
+                update(OutboxEvent)
+                .where(
+                    and_(
+                        OutboxEvent.event_id.in_(event_ids),
+                        OutboxEvent.status == "processing",
+                    )
+                )
+                .values(status="pending", claimed_at=None)
+            )
+            await self._commit_if_not_in_transaction(session)
+
     async def mark_outbox_published(self, event_id: str) -> None:
         """Mark outbox event as successfully published."""
         session = self._get_session_for_operation()

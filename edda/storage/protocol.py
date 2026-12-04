@@ -711,6 +711,18 @@ class StorageProtocol(Protocol):
         """
         ...
 
+    async def release_outbox_events(self, event_ids: list[str]) -> None:
+        """
+        Release claimed outbox events back to pending.
+
+        Events are released only while they are still 'processing'; terminal
+        states and retry counts are left unchanged.
+
+        Args:
+            event_ids: Event identifiers to release
+        """
+        ...
+
     async def mark_outbox_published(self, event_id: str) -> None:
         """
         Mark outbox event as successfully published.

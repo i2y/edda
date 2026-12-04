@@ -10,8 +10,9 @@ import contextlib
 import json
 import logging
 import random
+from collections.abc import Coroutine
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 import httpx2
 
@@ -21,6 +22,62 @@ if TYPE_CHECKING:
     from edda.storage.protocol import StorageProtocol
 
 logger = logging.getLogger(__name__)
+
+OUTBOX_RELEASE_TIMEOUT_SECONDS = 10.0
+
+
+T = TypeVar("T")
+
+
+def _consume_task_exception(task: asyncio.Task[Any]) -> None:
+    if not task.cancelled():
+        task.exception()
+
+
+async def _complete_shielded_write(
+    write: Coroutine[Any, Any, T] | asyncio.Task[T],
+    timeout: float = OUTBOX_RELEASE_TIMEOUT_SECONDS,
+) -> T:
+    """Finish a shielded operation even if the awaiting task is cancelled.
+
+    Once cancellation is received, every exit raises CancelledError so the
+    shutdown request cannot be replaced by a timeout or an operation error.
+    """
+    write_task = write if isinstance(write, asyncio.Task) else asyncio.create_task(write)
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    current_task = asyncio.current_task()
+    interrupted = current_task is not None and current_task.cancelling() > 0
+    timed_out = False
+
+    while not write_task.done():
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            timed_out = True
+            break
+
+        try:
+            done, _ = await asyncio.wait({write_task}, timeout=remaining)
+        except asyncio.CancelledError:
+            interrupted = True
+            continue
+
+        if not done:
+            timed_out = True
+            break
+
+    if timed_out:
+        write_task.cancel()
+        write_task.add_done_callback(_consume_task_exception)
+        if interrupted:
+            raise asyncio.CancelledError
+        raise TimeoutError("timed out waiting for shielded outbox operation")
+
+    if interrupted:
+        if not write_task.cancelled():
+            write_task.exception()
+        raise asyncio.CancelledError
+    return write_task.result()
 
 
 def _created_at_utc(value: Any) -> datetime:
@@ -203,7 +260,29 @@ class OutboxRelayer:
             Number of events processed
         """
         # Get pending events
-        events = await self.storage.get_pending_outbox_events(limit=self.batch_size)
+        was_running = self._running
+        claim_task = asyncio.create_task(
+            self.storage.get_pending_outbox_events(limit=self.batch_size)
+        )
+        try:
+            events = await _complete_shielded_write(
+                claim_task,
+                timeout=OUTBOX_RELEASE_TIMEOUT_SECONDS,
+            )
+        except asyncio.CancelledError:
+            if claim_task.done() and not claim_task.cancelled():
+                try:
+                    claimed_events = claim_task.result()
+                except Exception as e:
+                    logger.error(
+                        f"Outbox event claim failed during shutdown: {e}",
+                        exc_info=True,
+                    )
+                else:
+                    await self._release_unsent_events(claimed_events, 0)
+            else:
+                logger.error("Timed out waiting for the outbox event claim during shutdown")
+            raise
 
         if not events:
             return 0
@@ -211,16 +290,42 @@ class OutboxRelayer:
         logger.debug(f"Processing {len(events)} pending outbox events")
 
         # Publish each event
-        for event in events:
-            try:
-                await self._publish_event(event)
-            except Exception as e:
-                logger.error(
-                    f"Failed to publish event {event['event_id']}: {e}",
-                    exc_info=True,
-                )
+        processed_count = 0
+        try:
+            for event in events:
+                if was_running and not self._running:
+                    break
+                try:
+                    await self._publish_event(event)
+                except Exception as e:
+                    logger.error(
+                        f"Failed to publish event {event['event_id']}: {e}",
+                        exc_info=True,
+                    )
+                processed_count += 1
+        except asyncio.CancelledError:
+            await self._release_unsent_events(events, processed_count)
+            raise
+
+        if was_running and not self._running and processed_count < len(events):
+            await self._release_unsent_events(events, processed_count)
 
         return len(events)
+
+    async def _release_unsent_events(
+        self, events: list[dict[str, Any]], processed_count: int
+    ) -> None:
+        event_ids = [event["event_id"] for event in events[processed_count:]]
+        if not event_ids:
+            return
+
+        try:
+            await _complete_shielded_write(
+                self.storage.release_outbox_events(event_ids),
+                timeout=OUTBOX_RELEASE_TIMEOUT_SECONDS,
+            )
+        except Exception as e:
+            logger.error(f"Failed to release unsent outbox events: {e}", exc_info=True)
 
     async def _publish_event(self, event: dict[str, Any]) -> None:
         """
@@ -292,7 +397,18 @@ class OutboxRelayer:
             response.raise_for_status()
 
             # Mark as published
-            await self.storage.mark_outbox_published(event_id)
+            try:
+                await _complete_shielded_write(
+                    self.storage.mark_outbox_published(event_id),
+                    timeout=OUTBOX_RELEASE_TIMEOUT_SECONDS,
+                )
+            except TimeoutError:
+                logger.error(
+                    f"Timed out marking event {event_id} as published; "
+                    "leaving it processing for stale-claim retry",
+                    exc_info=True,
+                )
+                return
             logger.info(f"Successfully published event {event_id}")
 
         except httpx2.HTTPStatusError as e:

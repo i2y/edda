@@ -395,6 +395,8 @@ await relayer.start()
 await relayer.stop()
 ```
 
+When a relayer stops, it hands back the events it claimed but did not send, so they can be claimed again without waiting for the stale-claim timeout.
+
 **Configuration Options:**
 
 | Parameter | Type | Default | Description |
