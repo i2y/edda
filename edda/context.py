@@ -5,6 +5,7 @@ This module provides the WorkflowContext class for workflow execution,
 managing state, history, and replay during workflow execution.
 """
 
+import asyncio
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -16,6 +17,7 @@ from edda.exceptions import (
     RetryExhaustedError,
     RunAbortedError,
     TerminalError,
+    WorkerStoppingError,
     WorkflowCancelledException,
     kernel_error_class,
     kernel_error_code,
@@ -81,6 +83,19 @@ def _restore_step_error(record: dict[str, Any]) -> Exception:
     return restored
 
 
+def stop_requested(ctx: "WorkflowContext") -> asyncio.Event:
+    """Return the shutdown-stop event of the app start that admitted this run.
+
+    The event is set when ``EddaApp.shutdown()`` begins, whether or not a
+    drain is configured. Activity bodies may poll or await it to finish their
+    current unit of work. Workflow code must not branch on it: a replay is
+    not shutting down and would take another path.
+    """
+    if ctx._stop_requested_event is None:
+        ctx._stop_requested_event = asyncio.Event()
+    return ctx._stop_requested_event
+
+
 class WorkflowContext:
     """
     Context for workflow execution.
@@ -101,6 +116,7 @@ class WorkflowContext:
         is_replaying: bool = False,
         hooks: Any = None,
         lock_id: str | None = None,
+        stop_requested_event: asyncio.Event | None = None,
     ):
         """
         Initialize workflow context.
@@ -162,6 +178,10 @@ class WorkflowContext:
         # an ordinary workflow failure.
         self._run_abort_error: RunAbortedError | None = None
 
+        # The stop event of the app start this run belongs to. None belongs
+        # to a standalone/test context outside an app run.
+        self._stop_requested_event = stop_requested_event
+
         # Patch decision state (SEMANTICS §2b): the row ids of the history
         # entries this run can replay, the furthest entry it has consumed,
         # the patch markers the history holds, and this run's answers.
@@ -191,6 +211,11 @@ class WorkflowContext:
         """Raise the run's abort error when an earlier primitive poisoned it."""
         if self._run_abort_error is not None:
             raise self._run_abort_error
+
+    def _raise_if_worker_stopping(self) -> None:
+        """Abort this run when its worker refuses new work after shutdown began."""
+        if self._stop_requested_event is not None and self._stop_requested_event.is_set():
+            raise self._poison_run(WorkerStoppingError("worker is stopping"))
 
     @property
     def storage(self) -> StorageProtocol:
@@ -618,7 +643,12 @@ class WorkflowContext:
             raise
 
     async def _run_step(
-        self, name: str, fn: Callable[[], Awaitable[T]], *, effect: bool = False
+        self,
+        name: str,
+        fn: Callable[[], Awaitable[T]],
+        *,
+        effect: bool = False,
+        allow_when_stopping: bool = False,
     ) -> T:
         """
         Run a kernel primitive as a recorded workflow step (internal use only).
@@ -641,6 +671,8 @@ class WorkflowContext:
             if isinstance(cached, dict) and cached.get("_error"):
                 raise _restore_step_error(cached)
             return cast(T, cached)
+        if not allow_when_stopping:
+            self._raise_if_worker_stopping()
 
         async def record_kernel_failure(error: Exception) -> None:
             try:

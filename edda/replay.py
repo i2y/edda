@@ -11,8 +11,8 @@ import hashlib
 import inspect
 import logging
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import AsyncExitStack, asynccontextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from typing import Any
 
 from edda.channels import WaitForChannelMessageException, WaitForTimerException
@@ -85,6 +85,50 @@ class ReplayEngine:
         self.capability_key = capability_key
         self.after_run = after_run
         self.wake_resumption = wake_resumption
+
+        # Runs admitted by this app start. Shutdown sets the stop event first;
+        # after that no run can be admitted, and the drain waits for the count.
+        self._stop_requested_event = asyncio.Event()
+        self._active_runs = 0
+        self._no_active_runs = asyncio.Event()
+        self._no_active_runs.set()
+
+    @property
+    def stop_requested_event(self) -> asyncio.Event:
+        """The shutdown-stop event of the app start this engine belongs to."""
+        return self._stop_requested_event
+
+    def begin_shutdown(self) -> None:
+        """Refuse further runs and signal activities to finish their unit of work."""
+        self._stop_requested_event.set()
+
+    @contextmanager
+    def _run_admission(self) -> Iterator[bool]:
+        """Count one admitted run, or refuse it once shutdown has begun.
+
+        Admission and the shutdown mark are both event-loop steps, so a run
+        admitted before the mark is already counted when the drain begins to
+        wait, and no run can enter after it.
+        """
+        admitted = not self._stop_requested_event.is_set()
+        if admitted:
+            self._active_runs += 1
+            self._no_active_runs.clear()
+        try:
+            yield admitted
+        finally:
+            if admitted:
+                self._active_runs -= 1
+                if self._active_runs == 0:
+                    self._no_active_runs.set()
+
+    async def wait_for_runs(self, timeout: float) -> bool:
+        """Wait until no admitted run remains; False when the timeout passes."""
+        try:
+            await asyncio.wait_for(self._no_active_runs.wait(), timeout)
+        except TimeoutError:
+            return False
+        return True
 
     async def _invoke_workflow(
         self,
@@ -283,6 +327,27 @@ class ReplayEngine:
         input_data: dict[str, Any],
         claimed_ok: bool = False,
     ) -> str:
+        """Run a stored first run unless this worker has begun shutdown."""
+        with self._run_admission() as admitted:
+            if not admitted:
+                logger.info(
+                    "Not starting first run of %s: worker is shutting down; "
+                    "the stored running instance is left for another worker",
+                    instance_id,
+                )
+                return instance_id
+            return await self._run_new_workflow_inner(
+                instance_id, workflow_name, workflow_func, input_data, claimed_ok
+            )
+
+    async def _run_new_workflow_inner(
+        self,
+        instance_id: str,
+        workflow_name: str,
+        workflow_func: Callable[..., Any],
+        input_data: dict[str, Any],
+        claimed_ok: bool = False,
+    ) -> str:
         """
         Run the first run of an instance stored by create_workflow_instance.
 
@@ -317,6 +382,7 @@ class ReplayEngine:
                 is_replaying=False,
                 hooks=self.hooks,
                 lock_id=lock_id,
+                stop_requested_event=self.stop_requested_event,
             )
             # Set default retry policy for activity resolution
             ctx._app_retry_policy = self.default_retry_policy
@@ -623,6 +689,23 @@ class ReplayEngine:
         already_locked: bool = False,
         lock_id: str | None = None,
     ) -> None:
+        """Resume an instance unless this worker has begun shutdown."""
+        with self._run_admission() as admitted:
+            if not admitted:
+                logger.info("Not resuming %s here: worker is shutting down", instance_id)
+                return
+            await self._resume_workflow_inner(
+                instance_id, workflow_func, _event, already_locked, lock_id
+            )
+
+    async def _resume_workflow_inner(
+        self,
+        instance_id: str,
+        workflow_func: Callable[..., Any],
+        _event: Any = None,
+        already_locked: bool = False,
+        lock_id: str | None = None,
+    ) -> None:
         """
         Resume a workflow instance (with replay).
 
@@ -662,17 +745,26 @@ class ReplayEngine:
             # and then keeps the lease alive.
             claim_id = lock_id or self.worker_id
             try:
-                await run_with_lock_heartbeat(
-                    self.storage,
-                    instance_id,
-                    claim_id,
-                    lambda: self._execute_workflow_logic(
-                        instance, instance_id, workflow_func, lock_id=claim_id
-                    ),
-                    refresh_interval=60,
-                )
-            except LockLostError:
-                logger.warning("Lock lost during resume of %s; new owner continues", instance_id)
+                try:
+                    await run_with_lock_heartbeat(
+                        self.storage,
+                        instance_id,
+                        claim_id,
+                        lambda: self._execute_workflow_logic(
+                            instance, instance_id, workflow_func, lock_id=claim_id
+                        ),
+                        refresh_interval=60,
+                    )
+                except LockLostError:
+                    logger.warning(
+                        "Lock lost during resume of %s; new owner continues", instance_id
+                    )
+            finally:
+                # A wait registration has already released this claim in its
+                # own transaction; release_lock is then a no-op. After-run
+                # work follows the release, never the other way around.
+                await self.storage.release_lock(instance_id, claim_id)
+                await self.perform_after_run(instance_id)
         else:
             # Acquire lock for this workflow under a fresh epoch identity
             lock_id = new_lock_identity(self.worker_id)
@@ -746,6 +838,7 @@ class ReplayEngine:
             is_replaying=True,
             hooks=self.hooks,
             lock_id=lock_id,
+            stop_requested_event=self.stop_requested_event,
         )
         # Set default retry policy for activity resolution
         ctx._app_retry_policy = self.default_retry_policy
@@ -951,6 +1044,19 @@ class ReplayEngine:
         workflow_func: Callable[..., Any],
         is_replay: bool = False,
     ) -> Any:
+        """Execute with the instance lock unless this worker has begun shutdown."""
+        with self._run_admission() as admitted:
+            if not admitted:
+                logger.info("Not executing %s here: worker is shutting down", instance_id)
+                return None
+            return await self._execute_with_lock_inner(instance_id, workflow_func, is_replay)
+
+    async def _execute_with_lock_inner(
+        self,
+        instance_id: str,
+        workflow_func: Callable[..., Any],
+        is_replay: bool = False,
+    ) -> Any:
         """
         Execute workflow function with distributed lock.
 
@@ -981,6 +1087,7 @@ class ReplayEngine:
                 is_replaying=is_replay,
                 hooks=self.hooks,
                 lock_id=lock_id,
+                stop_requested_event=self.stop_requested_event,
             )
             # Set default retry policy for activity resolution
             ctx._app_retry_policy = self.default_retry_policy
@@ -1076,6 +1183,7 @@ class ReplayEngine:
                     is_replaying=False,
                     hooks=self.hooks,
                     lock_id=lock_id,
+                    stop_requested_event=self.stop_requested_event,
                 )
                 # Set default retry policy for activity resolution
                 ctx._app_retry_policy = self.default_retry_policy
@@ -1177,6 +1285,7 @@ class ReplayEngine:
                     is_replaying=False,
                     hooks=self.hooks,
                     lock_id=lock_id,
+                    stop_requested_event=self.stop_requested_event,
                 )
                 # Set default retry policy for activity resolution
                 ctx._app_retry_policy = self.default_retry_policy

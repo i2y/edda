@@ -218,7 +218,7 @@ async def _wait_for_terminal(
         async def _deadline() -> float:
             return time.time() + timeout
 
-        deadline = await ctx._run_step("edda.wait_deadline", _deadline)
+        deadline = await ctx._run_step("edda.wait_deadline", _deadline, allow_when_stopping=True)
     # Subscribe before polling: a notice published after the poll is then
     # behind the subscription cursor and wakes the receive.
     await subscribe(ctx, notify_ch, mode="broadcast")
@@ -260,9 +260,11 @@ async def wait_task(
         return task
 
     async def poll() -> dict[str, Any] | None:
-        return await ctx._run_step("edda.get_task", _get)
+        return await ctx._run_step("edda.get_task", _get, allow_when_stopping=True)
 
-    task = await ctx._run_step("edda.get_task", _get)  # learns the channel to watch
+    task = await ctx._run_step(
+        "edda.get_task", _get, allow_when_stopping=True
+    )  # learns the channel to watch
     return await _wait_for_terminal(ctx, tasks_channel(task["channel"]), timeout_seconds, poll)
 
 
@@ -280,6 +282,6 @@ async def wait_any_task(
         return None
 
     async def poll() -> dict[str, Any] | None:
-        return await ctx._run_step("edda.find_settled_task", _settled)
+        return await ctx._run_step("edda.find_settled_task", _settled, allow_when_stopping=True)
 
     return await _wait_for_terminal(ctx, tasks_channel(channel), timeout_seconds, poll)

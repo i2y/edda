@@ -35,7 +35,7 @@ from edda.channels import (
 )
 from edda.children import ChildWorkflow, execute_child, start_child
 from edda.compensation import compensation, on_failure, register_compensation
-from edda.context import WorkflowContext
+from edda.context import WorkflowContext, stop_requested
 from edda.exceptions import (
     ActorNameTakenError,
     ChildWorkflowCancelledError,
@@ -82,6 +82,7 @@ __all__ = [
     "ActivityInfo",
     "get_activity_info",
     "WorkflowContext",
+    "stop_requested",
     # Channel-based Messaging (Erlang mailbox-style)
     "ChannelMessage",
     "subscribe",

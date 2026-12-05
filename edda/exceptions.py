@@ -217,6 +217,10 @@ class AppNotRunningError(Exception):
     down. The sender sends the event again (HTTP 503)."""
 
 
+class WorkerStoppingError(Exception):
+    """The worker is shutting down, so this run must not start new work."""
+
+
 class RunAbortedError(BaseException):
     """The current workflow run must stop without a recorded outcome.
 

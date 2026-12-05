@@ -399,6 +399,8 @@ app = EddaApp(
 |-----------|------|---------|-------------|
 | `leader_heartbeat_interval` | `int` | `15` | Interval in seconds for leader heartbeat |
 | `leader_lease_duration` | `int` | `45` | Duration in seconds before leadership expires |
+| `shutdown_drain_timeout` | `float` | `0.0` | Seconds shutdown waits for in-progress runs to end at a safe point. `0.0` keeps the default immediate cancellation |
+| `exclusive_worker_id` | `str \| None` | `None` | A worker ID reserved for one live process; a restarted process takes back that ID's leftover locks at startup |
 
 **Notes:**
 
@@ -406,6 +408,64 @@ app = EddaApp(
 - Default values work well for most deployments
 - Reduce `leader_lease_duration` for faster failover (minimum: 3x heartbeat interval)
 - Leader election uses the database for coordination (no external dependencies)
+
+### Graceful Shutdown Drain
+
+By default `shutdown()` cancels workflow runs in progress. An activity cut in the middle is not recorded, so another worker runs that activity again when it resumes the instance. For workers whose activities can finish a unit of work quickly, opt in to a drain:
+
+```python
+app = EddaApp(
+    service_name="order-service",
+    db_url="postgresql://...",
+    shutdown_drain_timeout=20.0,
+)
+```
+
+When shutdown begins, the worker immediately refuses new events and admits no new workflow runs. A run already in progress may finish the activity it is currently executing and record its result. It then stops before the next activity or recorded kernel step that its history does not answer. The instance remains `running` and unlocked, so another worker resumes it by replay. A run may still register a durable wait (`receive`, `wait_event`, `sleep`, `wait_task` and similar waits); it then ends as `waiting` instead of remaining runnable.
+
+`shutdown_drain_timeout` is the only deadline of the drain. There is no separate per-activity deadline: the drain waits until every admitted run reaches one of those safe endings or the timeout passes, whichever happens first. After the timeout the remaining runs are cancelled as they are without a drain.
+
+Activities can cooperate with the drain through `stop_requested(ctx)`. The returned `asyncio.Event` is set as soon as shutdown begins, whether or not a drain is configured:
+
+```python
+from edda import activity, stop_requested, WorkflowContext
+
+@activity(transactional=False)
+async def import_batch(ctx: WorkflowContext, rows: list[dict]) -> dict:
+    imported = 0
+    for row in rows:
+        if stop_requested(ctx).is_set():
+            break
+        await import_row(row)
+        imported += 1
+    return {"imported": imported}
+```
+
+The activity can then return a checkpoint as its normal result, and the workflow can use that result on a later worker. A run keeps the stop event of the application start that admitted it. Workflow code itself must not branch on this event: during replay the worker is normally not shutting down, so the replay would take a different path and break determinism. Use it in activity bodies only.
+
+### Exclusive Worker IDs
+
+A normal worker ID is unique to the process. Some platforms instead give each machine a stable identity and guarantee that only one live process uses it. Pass that identity as `exclusive_worker_id`:
+
+```python
+# Kubernetes: pass metadata.name through the Downward API as POD_NAME
+app = EddaApp(
+    service_name="order-service",
+    db_url="postgresql://...",
+    exclusive_worker_id=os.environ["POD_NAME"],
+)
+
+# Fly.io: the machine ID is already in the environment
+app = EddaApp(
+    service_name="order-service",
+    db_url="postgresql://...",
+    exclusive_worker_id=os.environ["FLY_MACHINE_ID"],
+)
+```
+
+At startup, before background work begins, the process releases instance locks held by process identities of the same worker ID and removes the old leader lock. A process restarted after a crash can therefore continue its instances within seconds instead of waiting for their leases to expire.
+
+This is safe only when the platform really keeps the ID exclusive. Suitable IDs are a Kubernetes pod name passed with the Downward API (`metadata.name`) and a Fly Machine ID (`FLY_MACHINE_ID`). Unsuitable IDs include a service name shared by replicas, the hostname of a pod using `hostNetwork`, and one ID used by two apps in a process. Kubernetes can break the promise when a pod is force-deleted while its node is unreachable. If two running apps do use the same ID, the later one takes the earlier one's locks; lock fencing then rejects the earlier one's writes.
 
 ### Workflow Resumption Polling
 

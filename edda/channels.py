@@ -325,7 +325,7 @@ async def subscribe(
         async def _check_privacy() -> None:
             await _enforce_direct_privacy(ctx, channel)
 
-        await ctx._run_step(f"edda.subscribe_{channel}", _check_privacy)
+        await ctx._run_step(f"edda.subscribe_{channel}", _check_privacy, allow_when_stopping=True)
 
     # Check for mode conflict
     existing_mode = await ctx.storage.get_channel_mode(actual_channel)
@@ -490,6 +490,10 @@ async def receive(
             if waiting_messages:
                 sources.append((wait_channel, waiting_messages))
         sources.sort(key=lambda source: min(msg["id"] for msg in source[1]))
+        if sources:
+            # Registration of the wait is allowed during a drain, but consuming
+            # a pending message is new work and is not.
+            ctx._raise_if_worker_stopping()
         for source_channel, pending in sources:
             subscription = await _get_subscription(ctx, source_channel)
             competing = bool(subscription and subscription.get("mode") == "competing")

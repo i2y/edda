@@ -41,6 +41,9 @@ from sqlalchemy import (
     text,
     update,
 )
+from sqlalchemy import (
+    cast as sql_cast,
+)
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
@@ -2306,6 +2309,68 @@ class SQLAlchemyStorage:
                 )
             )
             await session.commit()
+
+    def _worker_lock_identity_condition(self, column: Any, worker_id: str) -> ColumnElement[bool]:
+        """Exact SQL match for ``new_lock_identity(worker_id)`` holders.
+
+        ``LIKE`` would treat an operator-supplied ``%`` or ``_`` as a wildcard,
+        so the prefix is compared as a fixed-length substring and the whole
+        holder by character length. MySQL's default collation is insensitive
+        to case and accents, and its ``LENGTH`` counts bytes; the binary cast
+        and ``CHAR_LENGTH`` keep the exact identity semantics there too.
+        """
+        prefix = worker_id + "#"
+        prefix_expression = func.substr(column, 1, len(prefix))
+        if self.engine.dialect.name == "mysql":
+            prefix_matches = sql_cast(prefix_expression, LargeBinary) == prefix.encode("utf-8")
+            length_matches = func.char_length(column) == len(worker_id) + 17
+        else:
+            prefix_matches = prefix_expression == prefix
+            length_matches = func.length(column) == len(worker_id) + 17
+        return and_(prefix_matches, length_matches)
+
+    async def release_locks_of_worker(self, worker_id: str, system_locks: list[str]) -> int:
+        """Release instance/system locks of every process identity of worker_id.
+
+        The instance update and the system-lock deletion commit in one
+        transaction. Only Python framework instances are released; rows of the
+        Go port (``framework='go'``) are left to it.
+        """
+        session = self._get_session_for_operation(is_lock_operation=True)
+        async with self._session_scope(session) as session:
+            instance_identity = self._worker_lock_identity_condition(
+                WorkflowInstance.locked_by, worker_id
+            )
+            result = await session.execute(
+                update(WorkflowInstance)
+                .where(
+                    and_(
+                        WorkflowInstance.framework == "python",
+                        instance_identity,
+                    )
+                )
+                .values(
+                    locked_by=None,
+                    locked_at=None,
+                    lock_expires_at=None,
+                    updated_at=datetime.now(UTC),
+                )
+            )
+            released = int(result.rowcount or 0)  # type: ignore[attr-defined]
+
+            if system_locks:
+                system_identity = self._worker_lock_identity_condition(
+                    SystemLock.locked_by, worker_id
+                )
+                await session.execute(
+                    delete(SystemLock).where(
+                        and_(
+                            SystemLock.lock_name.in_(system_locks),
+                            system_identity,
+                        )
+                    )
+                )
+            return released
 
     # -------------------------------------------------------------------------
     # History Methods (prefer external session)

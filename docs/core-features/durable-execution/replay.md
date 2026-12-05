@@ -482,6 +482,10 @@ Edda supports distributed execution, so workflows continue during deployment:
 3. Worker A shutdown
 4. Waiting workflows are taken over by Worker B (resume via replay)
 
+By default step 3 cancels the workflow code running on Worker A. With `EddaApp(shutdown_drain_timeout=...)`, shutdown first drains the runs it already admitted: the current activity may finish and record, the run stops before new unreplayed work, and the instance is left running and unlocked for Worker B. A run that reaches a durable wait registers it and ends in the corresponding waiting state. The drain is opt-in and has no additional per-activity deadline; when the configured timeout passes, shutdown cancels what is still running.
+
+On platforms that guarantee one live process per machine identity, `exclusive_worker_id` can make failover faster. Use a Kubernetes pod name supplied through the Downward API (`metadata.name`) or a Fly Machine ID (`FLY_MACHINE_ID`). A restarted process with the same exclusive ID takes back locks left by its crashed predecessor at startup. Do not use a service name shared by replicas, a hostname shared through `hostNetwork`, or one ID for two apps in a process. Force-deleting a pod while its node is unreachable is the Kubernetes case that can violate the one-live-process promise; if two live apps nevertheless share an ID, the later one takes the locks and fencing rejects the earlier one's writes.
+
 **Database-based exclusive control guarantee:**
 
 Edda's database-based exclusive control prevents multiple workers from executing the same workflow instance simultaneously:
@@ -612,7 +616,7 @@ Only kernel errors that carry a code are recorded as step results: `task_conflic
 
 ### Aborted Runs
 
-Any other error, such as a database error inside a primitive, is not a workflow outcome: the run is aborted with `RunAbortedError`, and every later primitive and activity in that run raises the same error. A lost lock (`LockLostError`) and a worker shutdown end the run the same way. An aborted run is not failed and nothing is compensated: the engine releases the lock, the instance stays `running`, and a later run replays it.
+Any other error, such as a database error inside a primitive, is not a workflow outcome: the run is aborted with `RunAbortedError`, and every later primitive and activity in that run raises the same error. A lost lock (`LockLostError`) and a worker shutdown end the run the same way. During a shutdown drain, the first unreplayed activity or recorded kernel step also aborts the run with a cause that says the worker is stopping. An aborted run is not failed and nothing is compensated: the engine releases the lock, the instance stays `running`, and a later run replays it.
 
 `RunAbortedError` derives from `BaseException`, so a broad `except Exception:` does not swallow it. Do not catch it, or `LockLostError`, in workflow code.
 

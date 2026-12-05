@@ -196,6 +196,10 @@ class Activity:
                 # Return cached successful result
                 return restored_result
 
+        # The history did not answer this call. During a shutdown drain an
+        # activity already running is untouched, but a new one does not start.
+        ctx._raise_if_worker_stopping()
+
         # Resolve retry policy (activity-level > app-level > default)
         retry_policy = self._resolve_retry_policy(ctx)
 

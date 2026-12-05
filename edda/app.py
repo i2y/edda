@@ -286,6 +286,8 @@ class EddaApp:
         leader_lease_duration: int = 45,
         capability_key: bytes | str | None = None,
         max_workflow_resumption_interval: float | None = None,
+        shutdown_drain_timeout: float = 0.0,
+        exclusive_worker_id: str | None = None,
     ):
         """
         Initialize Edda application.
@@ -339,6 +341,14 @@ class EddaApp:
                            default) or a value <= 0 keeps the default ceiling,
                            min(32 * base interval, 60). A value below the base
                            interval means the base interval.
+            shutdown_drain_timeout: Seconds shutdown waits for runs admitted before
+                           it to end at a wait, a completion or the next unanswered
+                           step. 0 (the default) cancels them as before.
+            exclusive_worker_id: Worker ID guaranteed exclusive to one live process
+                           (a Kubernetes pod name, a Fly Machine ID). It must be
+                           non-empty and contain no '#'. At startup the process takes
+                           back locks left by an earlier process of the same ID.
+                           None (the default) generates a process-unique ID.
         """
         self.db_url = db_url
         self.service_name = service_name
@@ -369,8 +379,25 @@ class EddaApp:
         self._notify_listener: Any = None
         self._notify_enabled = False
 
-        # Generate unique worker ID for this process
-        self.worker_id = generate_worker_id(service_name)
+        if exclusive_worker_id is not None and (
+            not exclusive_worker_id or "#" in exclusive_worker_id
+        ):
+            raise ValueError("exclusive_worker_id must be non-empty and must not contain '#'")
+
+        self.shutdown_drain_timeout = shutdown_drain_timeout
+        self.exclusive_worker_id = exclusive_worker_id
+
+        # A process normally gets a unique worker ID. An exclusive worker ID is
+        # the operator's promise that only one live process uses it at a time.
+        self.worker_id = (
+            exclusive_worker_id
+            if exclusive_worker_id is not None
+            else generate_worker_id(service_name)
+        )
+        # Even with an exclusive worker ID the leader lock needs a process-unique
+        # epoch: a restarted process must not be indistinguishable from its dead
+        # predecessor while the predecessor's lease is still live.
+        self._leader_lock_id = new_lock_identity(self.worker_id)
 
         # Initialize storage
         self.storage = self._create_storage(db_url)
@@ -651,8 +678,34 @@ class EddaApp:
         # An event loop policy set here could not change the running loop, and
         # the policy API is deprecated since Python 3.14.
 
+        # A shut-down app can be initialized again: its next runs belong to a
+        # fresh admission generation, with a fresh stop event on the new engine.
+        self._shutting_down = False
+        self._is_leader = False
+        self._background_tasks = []
+        self._leader_tasks = []
+        self._resume_wake_event = asyncio.Event()
+
         # Initialize storage
         await self.storage.initialize()
+
+        # A process with an exclusive worker ID takes back the instance locks
+        # its crashed predecessor left, and removes that predecessor's leader
+        # lock. This happens before any loop here can start a run.
+        if self.exclusive_worker_id is not None:
+            try:
+                released = await self.storage.release_locks_of_worker(
+                    self.worker_id, ["edda_leader"]
+                )
+            except Exception:
+                await self.storage.close()
+                raise
+            if released > 0:
+                logger.info(
+                    "Exclusive worker %s released %d instance lock(s) of its earlier process",
+                    self.worker_id,
+                    released,
+                )
 
         # Initialize LISTEN/NOTIFY if enabled
         await self._initialize_notify_listener()
@@ -712,6 +765,15 @@ class EddaApp:
         by a worker's poll.
         """
         self._shutting_down = True
+        if self.replay_engine is not None:
+            self.replay_engine.begin_shutdown()
+            if self.shutdown_drain_timeout > 0:
+                drained = await self.replay_engine.wait_for_runs(self.shutdown_drain_timeout)
+                if not drained:
+                    logger.warning(
+                        "Shutdown drain timed out after %.3f second(s); cancelling remaining runs",
+                        self.shutdown_drain_timeout,
+                    )
         await self._drain_event_tasks()
 
         # Stop outbox relayer if enabled
@@ -734,10 +796,11 @@ class EddaApp:
         await asyncio.gather(*self._background_tasks, return_exceptions=True)
 
         # Hand back the leader lock whether or not the election loop currently
-        # believes this worker leads: release_system_lock matches the worker id,
-        # so this is a no-op when another worker has already taken over.
+        # believes this worker leads: release_system_lock matches the identity
+        # this process held it under, so this is a no-op when another worker has
+        # already taken over.
         try:
-            await self.storage.release_system_lock("edda_leader", self.worker_id)
+            await self.storage.release_system_lock("edda_leader", self._leader_lock_id)
         except Exception as e:
             logger.warning("Error releasing leader lock during shutdown: %s", e, exc_info=True)
 
@@ -803,10 +866,13 @@ class EddaApp:
     def _retry_linked_cancel(self, instance_id: str, reason: str) -> None:
         """Cancel a linked child once its run releases the lock (SEMANTICS §7a).
 
-        One retry per child, from 50 ms doubling to 1 s, for 30 seconds. It
-        stops at shutdown; the leader sweep remains the backstop.
+        One retry per child, from 50 ms doubling to 1 s, for 30 seconds. During
+        a shutdown drain it is part of the ended parent's after-run work; the
+        leader sweep remains the backstop.
         """
-        if self._shutting_down or instance_id in self._linked_cancel_retries:
+        if (
+            self._shutting_down and self.shutdown_drain_timeout <= 0
+        ) or instance_id in self._linked_cancel_retries:
             return
         self._linked_cancel_retries.add(instance_id)
 
@@ -816,7 +882,7 @@ class EddaApp:
                 deadline = asyncio.get_running_loop().time() + 30.0
                 while asyncio.get_running_loop().time() < deadline:
                     await asyncio.sleep(delay)
-                    if self._shutting_down:
+                    if self._shutting_down and self.shutdown_drain_timeout <= 0:
                         return
                     instance = await self.storage.get_instance(instance_id)
                     if instance is None or instance.get("status") in (
@@ -904,7 +970,7 @@ class EddaApp:
                 # Try to acquire/renew leadership
                 self._is_leader = await self.storage.try_acquire_system_lock(
                     lock_name="edda_leader",
-                    worker_id=self.worker_id,
+                    worker_id=self._leader_lock_id,
                     timeout_seconds=self._leader_lease_duration,
                 )
 
@@ -1690,6 +1756,13 @@ class EddaApp:
             if self.replay_engine is None:
                 logger.error("Replay engine not initialized")
                 return
+            if self._shutting_down:
+                logger.debug(
+                    "Timer '%s' for %s recorded; not resumed here during shutdown",
+                    timer_id,
+                    instance_id,
+                )
+                return
 
             await self.replay_engine.resume_by_name(
                 instance_id, workflow_name, already_locked=True, lock_id=lock_id
@@ -1900,6 +1973,12 @@ class EddaApp:
                 if self.replay_engine is None:
                     logger.error("Replay engine not initialized")
                     continue
+                if self._shutting_down:
+                    logger.debug(
+                        "Receive timeout of %s recorded; not resumed here during shutdown",
+                        instance_id,
+                    )
+                    continue
 
                 await self.replay_engine.resume_by_name(
                     instance_id, workflow_name, already_locked=True, lock_id=lock_id
@@ -2080,6 +2159,9 @@ class EddaApp:
         Returns:
             Number of workflows successfully processed (lock acquired and resumed).
         """
+        if self._shutting_down:
+            return 0
+
         effective_batch = self._max_workflows_per_batch
         from edda.workflow import get_all_workflows
 
@@ -2141,6 +2223,8 @@ class EddaApp:
         try:
             while claimed_count < effective_batch:
                 raise_if_cancel_requested()
+                if self._shutting_down:
+                    break
                 lock_id = new_lock_identity(self.worker_id)
                 resumable = await claim_one(lock_id)
                 if not resumable:
@@ -2163,6 +2247,9 @@ class EddaApp:
                 workflow_name = workflow_info["workflow_name"]
 
                 raise_if_cancel_requested()
+                if self._shutting_down:
+                    await release_claim(instance_id, lock_id)
+                    break
                 try:
                     # Row was already claimed atomically by claim_resumable_workflows
                     try:
@@ -2179,8 +2266,6 @@ class EddaApp:
                     finally:
                         # Always release lock
                         await release_claim(instance_id, lock_id)
-                        if self.replay_engine is not None:
-                            await self.replay_engine.perform_after_run(instance_id)
 
                 except Exception as e:
                     raise_if_cancel_requested()

@@ -26,6 +26,10 @@
 
 ::: edda.WorkflowContext
 
+### stop_requested
+
+::: edda.stop_requested
+
 ---
 
 ## Instance Search

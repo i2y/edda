@@ -74,7 +74,7 @@ async def test_shutdown_releases_the_leader_lock_even_when_not_marked_leader(tmp
 
     # The row is this worker's, whether or not the election loop has set its flag.
     assert await app.storage.try_acquire_system_lock(
-        "edda_leader", app.worker_id, timeout_seconds=300
+        "edda_leader", app._leader_lock_id, timeout_seconds=300
     )
     app._is_leader = False
     await app.shutdown()

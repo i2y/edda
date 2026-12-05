@@ -207,7 +207,7 @@ Content-Type: application/json
 
 - 🔄 **Retry with exponential backoff**: another worker, or this one once it runs again, accepts the event
 
-`shutdown()` waits for the events it accepted before: the first runs of their workflows, their `on_event` handlers and their delivery to waiting workflows get 30 seconds to finish. What still runs then is cancelled, and a running worker resumes a cancelled first run or delivery.
+`shutdown()` waits for the events it accepted before: the first runs of their workflows, their `on_event` handlers and their delivery to waiting workflows get 30 seconds to finish. What still runs then is cancelled, and a running worker resumes a cancelled first run or delivery. With `shutdown_drain_timeout` configured, the drain of workflow runs happens first: no new run starts on this worker, an in-progress activity may finish and record, and each run stops at its next unanswered step or suspends into a durable wait before the event-task grace period begins.
 
 ### Delivery Guarantee
 

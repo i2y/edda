@@ -440,6 +440,20 @@ class StorageProtocol(Protocol):
         """
         ...
 
+    async def release_locks_of_worker(self, worker_id: str, system_locks: list[str]) -> int:
+        """Release the locks held by process identities of one worker ID.
+
+        An identity is ``worker_id + "#" + 16 hexadecimal digits``. In one
+        transaction, clear the lock fields of Python workflow instances held by
+        such an identity and delete the named system-lock rows held by one.
+        Other framework rows, other workers, plain worker IDs and malformed
+        identity shapes are untouched.
+
+        Returns:
+            Number of workflow-instance rows released.
+        """
+        ...
+
     # -------------------------------------------------------------------------
     # History Methods (for Deterministic Replay)
     # -------------------------------------------------------------------------
