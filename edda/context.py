@@ -131,6 +131,9 @@ class WorkflowContext:
 
         # Activity ID tracking for deterministic replay
         self.executed_activity_ids: set[str] = set()
+        # Compensation registrations of this run per (activity id, name): the
+        # n-th registration of a pair is the n-th entry stored with that pair.
+        self._compensation_registrations: dict[tuple[str, str], int] = {}
 
         # The activity IDs workflow code has used in this run (unlike
         # executed_activity_ids, not filled from history)
@@ -718,6 +721,25 @@ class WorkflowContext:
             activity_id: The activity ID where compensation was registered
         """
         # Serialize compensation action with full args and kwargs
+        # A replay reaches the registrations of earlier runs again. One whose
+        # entry is already stored writes nothing; otherwise every replay before
+        # a failure would add an entry, and the compensation would run once per
+        # entry.
+        pair = (activity_id, compensation_action.name)
+        ordinal = self._compensation_registrations.get(pair, 0) + 1
+        self._compensation_registrations[pair] = ordinal
+        stored = await self.storage.get_compensations(self.instance_id)
+        if (
+            sum(
+                1
+                for entry in stored
+                if entry.get("activity_id") == activity_id
+                and entry.get("activity_name") == compensation_action.name
+            )
+            >= ordinal
+        ):
+            return
+
         await self.storage.push_compensation(
             instance_id=self.instance_id,
             activity_id=activity_id,

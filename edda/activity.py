@@ -265,6 +265,9 @@ class Activity:
                             input_data,
                             retry_meta,
                         )
+                        await self._register_on_failure_compensation(
+                            ctx, activity_id, kwargs, result
+                        )
                     return result
 
                 # Execute activity in transaction (one attempt)
@@ -361,6 +364,35 @@ class Activity:
                 # Wait before next retry
                 await asyncio.sleep(delay)
 
+    async def _register_on_failure_compensation(
+        self, ctx: WorkflowContext, activity_id: str, kwargs: dict[str, Any], result: Any
+    ) -> None:
+        """Register the @on_failure compensation of this activity, if any.
+
+        Called with the activity's completion record, in its transaction, for
+        transactional and non-transactional activities alike.
+        """
+        if not (
+            hasattr(self.func, "_compensation_func") and hasattr(self.func, "_has_compensation")
+        ):
+            return
+        compensation_func = self.func._compensation_func
+
+        # Merge activity result and input kwargs for compensation parameters
+        # Convention: compensation function receives both input params and result values
+        comp_kwargs = {**kwargs}  # Start with input kwargs
+
+        # Add result values if result is a dict
+        if isinstance(result, dict):
+            comp_kwargs.update(result)
+
+        # Register the compensation
+        from edda.compensation import register_compensation
+
+        await register_compensation(ctx, compensation_func, activity_id=activity_id, **comp_kwargs)
+
+        print(f"[Activity] Auto-registered compensation: {compensation_func.__name__}")
+
     async def _execute_and_record(
         self,
         ctx: WorkflowContext,
@@ -440,26 +472,7 @@ class Activity:
             activity_id, self.name, result_for_storage, input_data, retry_metadata
         )
 
-        # Auto-register compensation if @on_failure decorator is present
-        if hasattr(self.func, "_compensation_func") and hasattr(self.func, "_has_compensation"):
-            compensation_func = self.func._compensation_func
-
-            # Merge activity result and input kwargs for compensation parameters
-            # Convention: compensation function receives both input params and result values
-            comp_kwargs = {**kwargs}  # Start with input kwargs
-
-            # Add result values if result is a dict
-            if isinstance(result, dict):
-                comp_kwargs.update(result)
-
-            # Register the compensation
-            from edda.compensation import register_compensation
-
-            await register_compensation(
-                ctx, compensation_func, activity_id=activity_id, **comp_kwargs
-            )
-
-            print(f"[Activity] Auto-registered compensation: {compensation_func.__name__}")
+        await self._register_on_failure_compensation(ctx, activity_id, kwargs, result)
 
         # Check if workflow was cancelled during activity execution
         instance = await ctx._get_instance()
