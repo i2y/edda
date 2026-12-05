@@ -479,6 +479,16 @@ class StorageProtocol(Protocol):
         """
         ...
 
+    async def get_max_archived_history_id(self, instance_id: str) -> int:
+        """
+        Get the largest archived history row ID of an instance.
+
+        Returns:
+            The largest ``workflow_history_archive.id`` for the instance,
+            or 0 when it has no archived history.
+        """
+        ...
+
     async def get_history_stats(self, instance_id: str) -> tuple[int, int]:
         """Return ``(row count, payload byte count)`` of the current iteration.
 

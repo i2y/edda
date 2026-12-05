@@ -126,6 +126,8 @@ class WorkflowContext:
         self.is_replaying = is_replaying
         self.hooks = hooks
         self._replay_engine: Any = None
+        self._iteration = 0
+        self._iteration_loaded = False
 
         # Activity ID tracking for deterministic replay
         self.executed_activity_ids: set[str] = set()
@@ -252,6 +254,13 @@ class WorkflowContext:
 
         return cast("AsyncSession", self.storage._get_session_for_operation())  # type: ignore[attr-defined]
 
+    async def _load_iteration(self) -> None:
+        """Read this run's recur-iteration discriminator once (internal use only)."""
+        if self._iteration_loaded:
+            return
+        self._iteration = await self.storage.get_max_archived_history_id(self.instance_id)
+        self._iteration_loaded = True
+
     async def _load_history(self) -> None:
         """
         Load execution history from storage (internal use only).
@@ -261,6 +270,7 @@ class WorkflowContext:
         if self._history_loaded:
             return
 
+        await self._load_iteration()
         history = await self.storage.get_history(self.instance_id)
 
         replayable_types = {

@@ -93,6 +93,7 @@ class ReplayEngine:
         input_data: dict[str, Any],
     ) -> Any:
         """Invoke a workflow with its context visible for spawn attribution."""
+        await ctx._load_iteration()
         token = _current_workflow_context.set(ctx)
         try:
             return await workflow_func(ctx, **input_data)
@@ -321,6 +322,7 @@ class ReplayEngine:
             ctx._app_retry_policy = self.default_retry_policy
             ctx._replay_engine = self
             ctx._capability_key = self.capability_key
+            await ctx._load_iteration()
 
             try:
                 # Call hook: workflow start
@@ -985,7 +987,8 @@ class ReplayEngine:
             ctx._replay_engine = self
             ctx._capability_key = self.capability_key
 
-            # Load history if replaying
+            # Load the run's iteration (and its history when replaying)
+            await ctx._load_iteration()
             if is_replay:
                 await ctx._load_history()
 

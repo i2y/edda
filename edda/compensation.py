@@ -7,8 +7,13 @@ the Saga pattern with automatic rollback on failure.
 
 import logging
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
+from edda.activity_info import (
+    ActivityInfo,
+    _compensation_idempotency_key,
+    _current_activity_info,
+)
 from edda.locking import LockLostError
 
 logger = logging.getLogger(__name__)
@@ -260,6 +265,18 @@ async def execute_compensations(ctx: "WorkflowContext") -> None:
             # (so a sandboxed instance cannot spawn an unsandboxed child).
             from edda.context import _current_workflow_context
 
+            compensated_activity_id = str(compensation_data.get("activity_id") or "")
+            info = ActivityInfo(
+                instance_id=ctx.instance_id,
+                workflow_name=ctx.workflow_name,
+                activity_id=compensated_activity_id,
+                attempt=1,
+                compensation=True,
+                idempotency_key=_compensation_idempotency_key(
+                    ctx.instance_id, int(cast(int, compensation_id))
+                ),
+            )
+            info_token = _current_activity_info.set(info)
             ctx._activity_depth += 1
             context_token = _current_workflow_context.set(ctx)
             try:
@@ -267,6 +284,7 @@ async def execute_compensations(ctx: "WorkflowContext") -> None:
             finally:
                 _current_workflow_context.reset(context_token)
                 ctx._activity_depth -= 1
+                _current_activity_info.reset(info_token)
 
             # Record compensation execution in history (with idempotency)
             try:

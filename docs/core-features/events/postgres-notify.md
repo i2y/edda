@@ -61,6 +61,7 @@ app = EddaApp(
 | `use_listen_notify` | `bool \| None` | `None` | Notification mode: `None` = auto-detect, `True` = force enable, `False` = force disable |
 | `notify_fallback_interval` | `int` | `30` | Fallback polling interval in seconds when NOTIFY is enabled |
 | `max_workflows_per_batch` | `int \| "auto" \| "auto:cpu"` | `10` | Workflows per resume cycle. `"auto"` scales by queue depth, `"auto:cpu"` by CPU usage |
+| `max_workflow_resumption_interval` | `float \| None` | `None` | Ceiling in seconds for idle resumption backoff when polling without NOTIFY. `None` or a value <= 0 uses the default ceiling |
 
 ### Auto-detection Behavior
 

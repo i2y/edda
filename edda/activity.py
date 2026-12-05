@@ -15,6 +15,11 @@ from typing import Any, TypeVar, cast
 
 import anyio
 
+from edda.activity_info import (
+    ActivityInfo,
+    _activity_idempotency_key,
+    _current_activity_info,
+)
 from edda.context import WorkflowContext, _restore_step_error
 from edda.exceptions import RetryExhaustedError, TerminalError, WorkflowCancelledException
 from edda.locking import LockLostError
@@ -33,6 +38,17 @@ F = TypeVar("F", bound=Callable[..., Any])
 # Write conflicts an attempt is restarted for, without counting a retry: SQLite's
 # busy errors, and PostgreSQL and MySQL deadlocks (is_write_conflict).
 _MAX_CONFLICT_RESTARTS = 10
+
+
+def _make_activity_info(ctx: WorkflowContext, activity_id: str, attempt: int) -> ActivityInfo:
+    return ActivityInfo(
+        instance_id=ctx.instance_id,
+        workflow_name=ctx.workflow_name,
+        activity_id=activity_id,
+        attempt=attempt,
+        compensation=False,
+        idempotency_key=_activity_idempotency_key(ctx.instance_id, ctx._iteration, activity_id),
+    )
 
 
 class Activity:
@@ -224,6 +240,9 @@ class Activity:
                         retry_metadata.total_duration_ms = int((time.time() - start_time) * 1000)
                         retry_metadata.total_attempts = attempt
                         retry_meta = retry_metadata
+                    info_token = _current_activity_info.set(
+                        _make_activity_info(ctx, activity_id, attempt)
+                    )
                     ctx._activity_depth += 1
                     try:
                         if self.is_async:
@@ -232,6 +251,7 @@ class Activity:
                             result = await anyio.to_thread.run_sync(self.func, ctx, *args, **kwargs)
                     finally:
                         ctx._activity_depth -= 1
+                        _current_activity_info.reset(info_token)
                     phase = "record"
                     input_data = {
                         "args": [to_json_dict(arg) for arg in args],
@@ -262,7 +282,7 @@ class Activity:
                         phase = "record"
 
                     result = await self._execute_and_record(
-                        ctx, activity_id, args, kwargs, retry_meta, mark_recording
+                        ctx, activity_id, args, kwargs, retry_meta, mark_recording, attempt
                     )
                     return result
 
@@ -349,6 +369,7 @@ class Activity:
         kwargs: dict[str, Any],
         retry_metadata: Any = None,
         mark_recording: Callable[[], None] | None = None,
+        attempt: int = 1,
     ) -> Any:
         """
         Execute activity function and record the result.
@@ -381,6 +402,7 @@ class Activity:
         # Execute the activity function (sync or async). While the body runs,
         # FS calls are allowed and kernel primitives run as part of this
         # activity instead of as recorded steps of their own.
+        info_token = _current_activity_info.set(_make_activity_info(ctx, activity_id, attempt))
         ctx._activity_depth += 1
         try:
             if self.is_async:
@@ -398,6 +420,7 @@ class Activity:
             raise
         finally:
             ctx._activity_depth -= 1
+            _current_activity_info.reset(info_token)
 
         # ... also when the body went on without raising the error.
         conflict = ctx.storage.transaction_conflict()

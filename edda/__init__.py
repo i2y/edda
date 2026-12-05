@@ -14,6 +14,7 @@ Example:
 import importlib.metadata
 
 from edda.activity import activity
+from edda.activity_info import ActivityInfo, get_activity_info
 from edda.app import EddaApp
 from edda.channels import (
     # Channel-based messaging (new unified API)
@@ -78,6 +79,8 @@ __all__ = [
     "EddaApp",
     "workflow",
     "activity",
+    "ActivityInfo",
+    "get_activity_info",
     "WorkflowContext",
     # Channel-based Messaging (Erlang mailbox-style)
     "ChannelMessage",

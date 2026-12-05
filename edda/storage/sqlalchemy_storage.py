@@ -2396,6 +2396,19 @@ class SQLAlchemyStorage:
                 for row in rows
             ]
 
+    async def get_max_archived_history_id(self, instance_id: str) -> int:
+        """Get the largest archived history row ID of an instance, or 0."""
+        session = self._get_session_for_operation()
+        async with self._session_scope(session) as session:
+            result = await session.execute(
+                text(
+                    "SELECT COALESCE(MAX(id), 0) FROM workflow_history_archive "
+                    "WHERE instance_id = :id"
+                ),
+                {"id": instance_id},
+            )
+            return int(result.scalar_one() or 0)
+
     async def get_history_stats(self, instance_id: str) -> tuple[int, int]:
         """Return the current iteration's history row count and payload bytes.
 

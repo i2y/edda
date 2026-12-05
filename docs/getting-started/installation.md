@@ -407,6 +407,22 @@ app = EddaApp(
 - Reduce `leader_lease_duration` for faster failover (minimum: 3x heartbeat interval)
 - Leader election uses the database for coordination (no external dependencies)
 
+### Workflow Resumption Polling
+
+When LISTEN/NOTIFY is unavailable or disabled, workers poll for running workflows whose locks are free. Empty polls use exponential backoff; `max_workflow_resumption_interval` sets the ceiling of that backoff in seconds:
+
+```python
+app = EddaApp(
+    service_name="demo-service",
+    db_url="postgresql://...",
+    max_workflow_resumption_interval=10.0,
+)
+```
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `max_workflow_resumption_interval` | `float \| None` | `None` | Ceiling in seconds for idle workflow-resumption backoff. `None` or a value <= 0 uses `min(32 * base interval, 60)`; a value below the base interval means the base interval. The ceiling applies before jitter. |
+
 ## Next Steps
 
 - **[Quick Start](quick-start.md)**: Build your first workflow in 5 minutes

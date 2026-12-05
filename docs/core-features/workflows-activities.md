@@ -149,6 +149,44 @@ To get two steps that are recorded and retried separately, call both activities 
 
 Before edda 0.17.2 the nested call took an ID from the workflow's counter. A replay does not run the outer activity's body, so the IDs of later calls shifted, and a later call of the same activity from the workflow could receive the nested call's result. History that already holds such a record keeps it.
 
+### Activity Information and Idempotency Keys
+
+An activity body or compensation can inspect the call it is running with `get_activity_info(ctx)`:
+
+```python
+from edda import activity, get_activity_info
+
+@activity
+async def charge(ctx, order_id: str, amount: int) -> dict:
+    info = get_activity_info(ctx)
+    assert info is not None
+
+    return await payment_client.post(
+        "/charges",
+        json={"order_id": order_id, "amount": amount},
+        headers={"Idempotency-Key": info.idempotency_key},
+    )
+```
+
+`get_activity_info` returns an `ActivityInfo` while an activity body or compensation runs, and `None` in workflow code or outside Edda. Concurrent activities, including activities started with `asyncio.gather()`, each see their own value. An activity called inside another activity runs as part of the outer call and sees the outer call's unchanged value.
+
+`ActivityInfo` has these fields:
+
+| Field | Description |
+|-------|-------------|
+| `instance_id` | The workflow instance ID |
+| `workflow_name` | The workflow function name |
+| `activity_id` | The activity call ID, such as `charge:1`; in a compensation, the ID of the compensated call |
+| `attempt` | The 1-based attempt of this activity body; retries increment it, compensation always uses `1` |
+| `compensation` | `True` while a compensation runs |
+| `idempotency_key` | A stable key to send to the external system performing the effect |
+
+The key is the same for every retry of one activity call. If a worker stops after the body started but before the completion was recorded, and another worker later runs the body again, the key is also the same. It is different for another activity call, another workflow instance, and the same activity ID in another `recur()` iteration. A compensation has its own stable key, different from the key of the activity call it compensates.
+
+Edda derives activity keys from `["edda.activity.v1", instance_id, iteration, activity_id]` and compensation keys from `["edda.compensation.v1", instance_id, compensation_id]`, encoded as compact UTF-8 JSON and hashed with SHA-256. The `iteration` value distinguishes history archived by `recur()` iterations.
+
+**Important:** Edda does not deduplicate effects in an external system by itself. It supplies the stable key; the external system must honour it, for example by applying one `Idempotency-Key` only once.
+
 ### Sync Activities (WSGI Compatibility)
 
 For WSGI environments (gunicorn, uWSGI) or legacy codebases, Edda supports synchronous activities:

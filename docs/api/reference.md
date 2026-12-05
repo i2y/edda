@@ -14,6 +14,14 @@
 
 ::: edda.activity
 
+### get_activity_info
+
+::: edda.get_activity_info
+
+### ActivityInfo
+
+::: edda.ActivityInfo
+
 ### WorkflowContext
 
 ::: edda.WorkflowContext

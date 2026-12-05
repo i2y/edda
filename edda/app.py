@@ -218,6 +218,23 @@ def _incoming_event_data(headers: dict[str, str], body: bytes, sent: dict[str, A
     return data
 
 
+def _workflow_resumption_backoff(
+    base: float, ceiling: float | None, consecutive_empty: int
+) -> float:
+    """The idle resumption-poll wait before jitter: the base interval doubled
+    once per consecutive empty poll, up to the ceiling. A ceiling of None or
+    <= 0 means min(32 * base, 60); a ceiling below the base means the base."""
+    if consecutive_empty <= 0:
+        return base
+    effective_ceiling: float = (
+        ceiling if ceiling is not None and ceiling > 0 else min(base * 32.0, 60.0)
+    )
+    effective_ceiling = max(base, effective_ceiling)
+    # The exponent is capped only so a long idle stretch cannot overflow a float.
+    unbounded = base * 2.0 ** min(consecutive_empty, 62)
+    return min(unbounded, effective_ceiling)
+
+
 def _require_cloudevent_attributes(attributes: dict[str, Any] | None) -> None:
     """Refuse an incoming event that lacks a required attribute or leaves it
     empty (SEMANTICS §3c). from_http would fill in a missing id itself, and a
@@ -268,6 +285,7 @@ class EddaApp:
         leader_heartbeat_interval: int = 15,
         leader_lease_duration: int = 45,
         capability_key: bytes | str | None = None,
+        max_workflow_resumption_interval: float | None = None,
     ):
         """
         Initialize Edda application.
@@ -316,6 +334,11 @@ class EddaApp:
                            environment variable. Without a key tokens are random and
                            recorded in history. Use the same key on every worker, and
                            keep it while instances that issued capabilities are alive.
+            max_workflow_resumption_interval: Ceiling in seconds for the idle
+                           workflow-resumption poll's exponential backoff. None (the
+                           default) or a value <= 0 keeps the default ceiling,
+                           min(32 * base interval, 60). A value below the base
+                           interval means the base interval.
         """
         self.db_url = db_url
         self.service_name = service_name
@@ -331,6 +354,7 @@ class EddaApp:
             capability_key.encode("utf-8") if isinstance(capability_key, str) else capability_key
         )
         self._message_retention_days = message_retention_days
+        self._max_workflow_resumption_interval = max_workflow_resumption_interval
 
         # Connection pool settings
         self._pool_size = pool_size
@@ -1929,7 +1953,8 @@ class EddaApp:
         When NOTIFY is disabled (SQLite/MySQL):
         - Uses adaptive backoff to reduce DB load when no workflows are ready
         - When workflows are processed, uses base interval (1s)
-        - When no workflows found, exponentially backs off up to 60 seconds
+        - When no workflows found, exponentially backs off up to
+          max_workflow_resumption_interval (default: min(32 * interval, 60) seconds)
         - Always adds jitter to prevent thundering herd in multi-pod deployments
 
         Args:
@@ -1953,10 +1978,11 @@ class EddaApp:
                         )
                     else:
                         jitter = random.uniform(0, interval * 0.3)
-                        if consecutive_empty > 0:
-                            backoff = min(interval * (2 ** min(consecutive_empty, 5)), 60)
-                        else:
-                            backoff = interval
+                        backoff = _workflow_resumption_backoff(
+                            interval,
+                            self._max_workflow_resumption_interval,
+                            consecutive_empty,
+                        )
                         wait_timeout = backoff + jitter
                     try:
                         await asyncio.wait_for(
@@ -1970,10 +1996,11 @@ class EddaApp:
                 else:
                     # Polling mode without a wake event: adaptive backoff
                     jitter = random.uniform(0, interval * 0.3)
-                    if consecutive_empty > 0:
-                        backoff = min(interval * (2 ** min(consecutive_empty, 5)), 60)
-                    else:
-                        backoff = interval
+                    backoff = _workflow_resumption_backoff(
+                        interval,
+                        self._max_workflow_resumption_interval,
+                        consecutive_empty,
+                    )
                     await asyncio.sleep(backoff + jitter)
 
                 count = await self._resume_running_workflows()
